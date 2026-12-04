@@ -11,6 +11,7 @@ import { PendingApprovalBanner } from "./components/PendingApprovalBanner";
 import { PocketLogo } from "./components/PocketLogo";
 import { TokenGate } from "./components/TokenGate";
 import { TodoPanel } from "./components/TodoPanel";
+import { getWorkspaceInfo } from "./api";
 import { useAgentStore } from "./store/useAgentStore";
 import type { Msg } from "./types";
 import { applyTheme } from "./theme";
@@ -27,6 +28,9 @@ import { reloadPage } from "./native";
  */
 const CapabilityPage = lazy(() =>
   import("./components/CapabilityPage").then((m) => ({ default: m.CapabilityPage })),
+);
+const WorkspacePage = lazy(() =>
+  import("./components/WorkspacePage").then((m) => ({ default: m.WorkspacePage })),
 );
 const TasksPage = lazy(() =>
   import("./components/TasksPage").then((m) => ({ default: m.TasksPage })),
@@ -47,7 +51,7 @@ function LazyFallback() {
  * 应用外壳：三个一级页签 + 可下钻的运行状态。
  *
  * 设计依据（按产品定位而非通用聊天 App 模板）：
- *   PocketMind 是「常驻在手机里的 Agent」，差异点是 41 个工具、25 项手机能力、
+ *   PocketMind 是「常驻在手机里的 Agent」，差异点是 51 个工具、25 项手机能力、
  *   服务端强制审批、定时任务、数据全本地。因此一级导航必须是
  *   对话 / 能力 / 任务 —— 让「它能做什么」和「它正在做什么」成为主路径，
  *   而不是像通用聊天客户端那样把它们折叠进设置面板。
@@ -55,7 +59,7 @@ function LazyFallback() {
  * 与旧结构的差别：
  *   - 顶栏从「品牌 + 5 个图标」简化为「会话 + 状态 + 设置」，其余下移到底部页签
  *   - 定时任务从顶栏独立浮层变成「任务」页的一部分，与环境健康、待审批合并
- *   - 41 个工具从设置第 900 行提到「能力」页，可直接点击发起
+ *   - 51 个工具从设置第 900 行提到「能力」页，可直接点击发起
  */
 export default function App() {
   const sessions = useAgentStore((s) => s.sessions);
@@ -81,6 +85,33 @@ export default function App() {
   const pendingApprovals = useAgentStore((s) => s.pendingApprovals);
 
   const [tab, setTab] = useState<TabKey>("chat");
+  const [workspaceAvailable, setWorkspaceAvailable] = useState(false);
+
+  // 原生 APK 的 Kotlin 引擎还没有工作区 API；只有 Termux/Python 运行时有。
+  // 这里探测一次 /api/workspace/info，避免在原生壳里露出一个点进去就 404 的页签。
+  // mock 模式也保留工作区：离线演示时文件树/编辑器/终端仍然可用。
+  useEffect(() => {
+    if (connectionStatus !== "connected") {
+      setWorkspaceAvailable(false);
+      return;
+    }
+    let alive = true;
+    (async () => {
+      try {
+        await getWorkspaceInfo();
+        if (alive) setWorkspaceAvailable(true);
+      } catch {
+        if (alive) setWorkspaceAvailable(false);
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [connectionStatus, mock]);
+
+  useEffect(() => {
+    if (!workspaceAvailable && tab === "workspace") setTab("chat");
+  }, [workspaceAvailable, tab]);
   const [draft, setDraft] = useState<string | undefined>(undefined);
   // 首次运行引导：后端已连通但模型未配置时弹一次（localStorage 记住「已完成/跳过」）。
   // 离线演示模式（mock）与令牌锁屏不弹；连接还没建立时不弹（等 health 的结论）。
@@ -326,6 +357,12 @@ export default function App() {
         </>
       )}
 
+      {tab === "workspace" && (
+        <Suspense fallback={<LazyFallback />}>
+          <WorkspacePage />
+        </Suspense>
+      )}
+
       {tab === "capability" && (
         <Suspense fallback={<LazyFallback />}>
           <CapabilityPage onRun={runFromCapability} />
@@ -346,6 +383,7 @@ export default function App() {
         active={tab}
         onChange={setTab}
         badge={{ tasks: pendingApprovals.length }}
+        hidden={workspaceAvailable ? [] : ["workspace"]}
       />
 
       {showOnboard && (
@@ -392,5 +430,11 @@ export default function App() {
 }
 
 function tabLabel(t: TabKey): string {
-  return t === "chat" ? "本地智能体 · 模型请求发往配置端点" : t === "capability" ? "它能替你做哪些事" : "常驻任务与运行状态";
+  return t === "chat"
+    ? "本地智能体 · 模型请求发往配置端点"
+    : t === "workspace"
+      ? "手机里的代码工作区"
+      : t === "capability"
+        ? "它能替你做哪些事"
+        : "常驻任务与运行状态";
 }

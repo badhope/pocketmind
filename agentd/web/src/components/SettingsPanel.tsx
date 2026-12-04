@@ -47,6 +47,14 @@ const RISK_LABEL: Record<string, string> = {
   danger: "危险",
 };
 
+/** agent 配置块的默认值（与后端 DEFAULTS.agent 对齐）：局部编辑时保持其余字段不丢。 */
+const AGENT_DEFAULTS = {
+  max_tool_retries: 2,
+  max_tool_chain_depth: 20,
+  max_turn_seconds: 900,
+  repeat_tool_limit: 3,
+};
+
 /** memory 配置块的默认值（与后端 DEFAULTS.memory 对齐）：局部编辑时保持其余字段不丢。 */
 const MEMORY_DEFAULTS = {
   auto_summarize: true,
@@ -628,7 +636,7 @@ export function SettingsPanel({
         </CollapsibleGroup>
 
         {/* 运行参数（此前只能在 config.json 里改） */}
-        <CollapsibleGroup title="运行参数" summary={`工具链 ${form.agent?.max_tool_chain_depth ?? 20} · 重试 ${form.agent?.max_tool_retries ?? 2}`}>
+        <CollapsibleGroup title="运行参数" summary={`工具链 ${form.agent?.max_tool_chain_depth ?? 20} · 重试 ${form.agent?.max_tool_retries ?? 2} · 单轮 ${form.agent?.max_turn_seconds ?? 900}s`}>
           <div className="field">
             <label htmlFor="cfg-chain-depth">工具调用链上限</label>
             <input
@@ -639,7 +647,7 @@ export function SettingsPanel({
               value={form.agent?.max_tool_chain_depth ?? 20}
               onChange={(e) =>
                 setForm((f) =>
-                  f ? { ...f, agent: { ...(f.agent ?? { max_tool_retries: 2, max_tool_chain_depth: 20 }), max_tool_chain_depth: Number(e.target.value) || 20 } } : f
+                  f ? { ...f, agent: { ...(f.agent ?? AGENT_DEFAULTS), max_tool_chain_depth: Number(e.target.value) || 20 } } : f
                 )
               }
             />
@@ -655,13 +663,45 @@ export function SettingsPanel({
               value={form.agent?.max_tool_retries ?? 2}
               onChange={(e) =>
                 setForm((f) =>
-                  f ? { ...f, agent: { ...(f.agent ?? { max_tool_retries: 2, max_tool_chain_depth: 20 }), max_tool_retries: Number(e.target.value) || 0 } } : f
+                  f ? { ...f, agent: { ...(f.agent ?? AGENT_DEFAULTS), max_tool_retries: Number(e.target.value) || 0 } } : f
                 )
               }
             />
             <p className="hint">
               仅对只读（safe）工具的瞬时失败生效；发短信/写文件/shell 等写操作绝不重试，避免重复副作用。
             </p>
+          </div>
+          <div className="field">
+            <label htmlFor="cfg-turn-seconds">单轮墙钟上限（秒）</label>
+            <input
+              id="cfg-turn-seconds"
+              type="number"
+              min={0}
+              max={3600}
+              value={form.agent?.max_turn_seconds ?? 900}
+              onChange={(e) =>
+                setForm((f) =>
+                  f ? { ...f, agent: { ...(f.agent ?? AGENT_DEFAULTS), max_turn_seconds: Number(e.target.value) || 0 } } : f
+                )
+              }
+            />
+            <p className="hint">一次请求最多跑多久；0 = 不限制，手机端建议 900 秒。超时会自动停止并保留已有消息。</p>
+          </div>
+          <div className="field">
+            <label htmlFor="cfg-repeat-limit">连续重复工具调用上限</label>
+            <input
+              id="cfg-repeat-limit"
+              type="number"
+              min={0}
+              max={10}
+              value={form.agent?.repeat_tool_limit ?? 3}
+              onChange={(e) =>
+                setForm((f) =>
+                  f ? { ...f, agent: { ...(f.agent ?? AGENT_DEFAULTS), repeat_tool_limit: Number(e.target.value) || 0 } } : f
+                )
+              }
+            />
+            <p className="hint">同一工具、同一参数连续超过多少次就拦截；0 = 关闭，默认 3。</p>
           </div>
         </CollapsibleGroup>
 
@@ -805,10 +845,10 @@ export function SettingsPanel({
                   .filter((m) => m.command);
                 setForm((f) => (f ? { ...f, server: { ...f.server, mcp: rows } } : f));
               }}
-              placeholder={"本地demo | python3 | tests/mcp_demo_server.py\n文件系统 | npx | -y @modelcontextprotocol/server-filesystem /sdcard"}
+              placeholder={"本地demo | python3 | /workspace/tests/mcp_demo_server.py\n文件系统 | mcp-server-filesystem | /workspace"}
             />
             <p className="hint">
-              MCP 是通用工具协议（Linux 基金会托管）。每行一个：名称 | 命令 | 参数。保存重启后自动连接，其工具会出现在「手机能力」里（默认需审批）。
+              MCP 是通用工具协议（Linux 基金会托管）。每行一个：名称 | 命令 | 参数。APK 已内置 Node 22、Python 3.12 与 `mcp-server-filesystem`；文件系统示例不需要 npx。保存重启后自动连接，其工具会出现在「手机能力」里（默认需审批）。
             </p>
           </div>
         </CollapsibleGroup>
@@ -829,8 +869,37 @@ export function SettingsPanel({
               启用 MCP Client（让 PocketMind 调用外部 MCP Server）
             </label>
             <p className="hint">
-              服务器列表每行一个：名称 | 命令 | 参数。保存后需重启服务生效，连接成功后其工具会出现在「MCP 扩展」分组（默认需审批）。
+              服务器列表每行一个：名称 | 命令或 URL | 参数。原生 APK 支持 Streamable HTTP 的 `https://…/mcp` URL；stdio 命令会经 PRoot 的 Linux 环境启动；APK 已内置 Node 22/Python 3.12，`mcp-server-filesystem` 可直接用。保存后重启服务生效，工具会出现在「MCP 扩展」分组（默认需审批）。
             </p>
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() =>
+                setForm((f) => {
+                  if (!f) return f;
+                  const servers = f.mcp_client?.servers ?? [];
+                  if (servers.some((s) => s.command === "mcp-server-filesystem")) return f;
+                  return {
+                    ...f,
+                    mcp_client: {
+                      ...(f.mcp_client || {}),
+                      enabled: true,
+                      servers: [
+                        ...servers,
+                        {
+                          name: "filesystem",
+                          command: "mcp-server-filesystem",
+                          args: ["/workspace"],
+                          auto_connect: true,
+                        },
+                      ],
+                    },
+                  };
+                })
+              }
+            >
+              填入内置文件系统 MCP
+            </button>
             <textarea
               rows={3}
               value={(form.mcp_client?.servers ?? [])
@@ -853,9 +922,9 @@ export function SettingsPanel({
                   .filter((s) => s.command);
                 setForm((f) => (f ? { ...f, mcp_client: { ...(f.mcp_client || {}), servers: rows } } : f));
               }}
-              placeholder={"github | npx | -y @modelcontextprotocol/server-github"}
+              placeholder={"demo | https://example.com/mcp\n文件系统 | mcp-server-filesystem | /workspace"}
             />
-            <p className="hint">需先安装对应 MCP Server 依赖（如 npx 包），且外部服务器需可从手机访问。</p>
+            <p className="hint">HTTP URL 不需要安装；stdio 命令在 guest 里执行，命令与参数会在 Linux 环境中拼成一行。内置 `mcp-server-filesystem` 可直接用；npx 拉其他包仍需联网。</p>
           </div>
         </CollapsibleGroup>
 

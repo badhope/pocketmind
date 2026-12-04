@@ -69,7 +69,12 @@ way past it, and a compromised page cannot either.
   permanent ones, and a live countdown. The model has no path around this card.</sub>
 </p>
 
-### 41 tools across the phone
+### 51 tools across the phone
+
+> The table below describes the Termux runtime (51 = 49 built-in plus the
+> `remember_fact` / `read_skill` tools registered at startup). The standalone APK
+> covers most of them with 39 native tools; the difference is WiFi toggling, offline TTS
+> and the stdio MCP server listed under honest boundaries.
 
 > The table below describes the Termux runtime (41 = 39 built-in plus the
 > `remember_fact` / `read_skill` tools registered at startup). The standalone APK
@@ -79,8 +84,8 @@ way past it, and a compromised page cannot either.
 | Group | Count | Examples |
 |---|---|---|
 | Phone (termux-api) | 25 | `send_sms` · `read_sms` · `make_call` · `get_location` · `take_photo` · `get_wifi_info` · `scan_wifi` · `list_sensors` · `get_clipboard` · `set_torch` · `download_file` |
-| Files | 4 | read · write · list · delete, confined to `$HOME`, `~/storage`, `/sdcard` with a denylist for `.ssh`, `.gnupg`, `.agent` |
-| Task orchestration | 3 | `todo_write` · `todo_clear` · `subagent` |
+| Files | 13 | read · write · list · delete · exact edit · grep · glob · `run_tests` · `git_diff` · `git_status` · `git_log` · `git_commit` · `apply_patch`, confined to `$HOME`, `~/storage`, `/sdcard` with a denylist for `.ssh`, `.gnupg`, `.agent` |
+| Task orchestration | 4 | `todo_write` · `todo_read` · `todo_clear` · `subagent` |
 | Knowledge base | 3 | `kb_add` · `kb_search` · `kb_list` — FTS5 trigram, retrieved only on explicit call |
 | Long-term memory | 1 | `remember_fact` — structured USER/FACT/JOURNAL files |
 | Skills | 1 | `read_skill` — progressive disclosure from `SKILL.md` |
@@ -89,9 +94,9 @@ way past it, and a compromised page cannot either.
 | Network | 2 | `web_search` · `read_url` — SSRF-hardened, `write` tier because the query leaves the device |
 
 <p align="center">
-  <img src="assets/screenshots/05-capabilities.png" width="880" alt="Capability page listing all 41 tools by group with risk badges" />
+  <img src="assets/screenshots/05-capabilities.png" width="880" alt="Capability page listing all 51 tools by group with risk badges" />
   <br />
-  <sub>Every tool is browsable in the app with its risk tier — 3 of the 41 are
+  <sub>Every tool is browsable in the app with its risk tier — 5 of the 51 are
   marked as destructive and always require confirmation.</sub>
 </p>
 
@@ -153,7 +158,7 @@ at once, and a malformed file returns 400 without writing partial data.
 
 ### Remote control, both directions
 
-- **MCP server** — exposes all 41 tools over stdio to Claude Desktop, Cline or Codex.
+- **MCP server** — exposes all 51 tools over stdio to Claude Desktop, Cline or Codex.
   This is a separate interface from the Web approval center, so the desktop host
   must supply its own confirmation; every tool description carries its risk prefix.
 - **Telegram gateway** — drive the phone from a chat. Write and danger actions
@@ -283,6 +288,8 @@ source, since phones never build it).
 Per-suite detail: [smoke/README.md](smoke/README.md).
 API reference: [docs/API.md](docs/API.md).
 Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Agent harness baseline: [docs/AGENT-HARNESS.md](docs/AGENT-HARNESS.md).
+Mobile dev workspace: [docs/DEV-WORKSPACE.md](docs/DEV-WORKSPACE.md) · [full plan](docs/DEV-WORKSPACE-FULL-PLAN.md).
 
 ## Project governance
 

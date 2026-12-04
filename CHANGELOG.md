@@ -9,7 +9,485 @@ Release mechanics are documented in [docs/VERSIONING.md](docs/VERSIONING.md).
 > Entries from 1.2.1 onward are written in English. Entries for 1.2.0 and earlier
 > are preserved verbatim in their original language as a historical record.
 
-## [Unreleased]
+## [1.9.2] - 2026-11-25
+
+### Fixed
+
+- **Qwen launcher on PRoot**: rootfs `/usr/bin/qwen` is now a plain shell
+  launcher that execs `/usr/bin/node .../cli-entry.js "$@"`, not an npm symlink
+  relying on `#!/usr/bin/env node`.
+- **PTY environment precedence**: `libpty` now replaces duplicate env keys, so
+  the guest `HOME=/root` and `PATH=/usr/local/bin:/usr/bin:...` from
+  `NativeProot.env` win over Android's host defaults. `qwen` is reachable from
+  the terminal.
+- **Rootfs validation and upgrade invalidation**: `NativeProot` checks
+  `busybox`, Node, Python, Git, Qwen, MCP and the `bin/sh`/`python3` symlinks
+  after extraction; a `pocketmind toolchain r2` stamp forces 1.9.1 users to
+  replace the old rootfs once.
+- **Qwen workspace masking**: `qwen_code` binds empty files/dirs over
+  `config.json`, `pocketmind.db`, `rules.json`, `checkpoints`, `audit`,
+  `proot`, etc., so the model cannot read host API keys or the rootfs.
+- Old rootfs is deleted before re-extraction to avoid double 585MB usage.
+
+### Verification
+
+- Native suite **109/109**, lint and assemble pass; frontend **83/83** and build
+  pass; backend **58/58**; APK 183MB, rootfs SHA
+  `f4618eedfbe1d597f6a131636e0c3a7cf4af5a2a1966759c09ef8d531c1bb5c9`.
+  Real-device checks remain in `docs/DEVICE-TEST.md`.
+
+## [1.9.1] - 2026-11-25
+
+### Added
+
+- **Toolchain discoverability**: the workspace “Linux environment” panel now
+  reads Qwen Code and MCP Filesystem versions from the rootfs package metadata
+  (`GET /api/workspace/proot` gains a `toolchain` object) and shows the exact
+  terminal/MCP commands.
+- **One-click built-in MCP**: Settings → MCP Client has a
+  “填入内置文件系统 MCP” button that enables the client and appends
+  `filesystem | mcp-server-filesystem | /workspace` without dropping existing
+  servers.
+- **Approval label**: `qwen_code` renders as “运行 Qwen Code” in tool cards;
+  the capability page’s task group mentions Qwen Code.
+
+### Changed
+
+- `qwen_code` now preflights the rootfs for `usr/bin/qwen` and returns
+  `capability_unavailable` on the 9MB minirootfs; it checks the LLM config before
+  extracting the 585MB rootfs.
+- Version single source moves to `1.9.1` / `191`.
+
+### Verification
+
+- Native suite **109/109**, lint and assemble pass; frontend **83/83** and build
+  pass; APK 183MB. The Qwen/MCP real-device checks remain in
+  `docs/DEVICE-TEST.md`.
+
+## [1.9.0] - 2026-11-25
+
+### Added
+
+- **Bundled agents, not a runtime shell**: the 176MB Alpine 3.21.3 rootfs now
+  includes **Qwen Code CLI 0.28.4** (Apache-2.0, Node 22.23.5) and the
+  **MCP Filesystem Server 2025.8.21** with its npm dependency tree. The Linux
+  terminal can run `qwen` directly; the native agent gets a `qwen_code` tool
+  that runs Qwen headless in the workspace, using the same OpenAI-compatible
+  endpoint configured in Settings. `mcp-server-filesystem` is available as a
+  stdio MCP command without `npx` or a network fetch.
+- **Native tool**: `qwen_code` is a `danger`/`agent` tool. `mode=plan` (default)
+  runs read-only analysis; `mode=write` runs `--approval-mode=yolo` inside the
+  guest and is only reachable after the outer PocketMind approval card. Output,
+  exit code, stderr and timeout are returned structurally.
+- **Toolchain upgrade**: Alpine 3.21.3, Node 22.23.5, Python 3.12.16, Git
+  2.47.3, GCC 14.2 and 64 packages; the rootfs is 585MB extracted. The old
+  3.20/Node 20 rootfs is replaced by the same asset path, so no new extraction
+  logic is needed.
+- **UI**: MCP examples now use `mcp-server-filesystem | /workspace` instead of
+  `npx -y @modelcontextprotocol/server-filesystem`; hints state that Node/Python
+  and the filesystem server are already bundled.
+
+### Changed
+
+- Version single source moves to `1.9.0` / `190`; MCP clientInfo follows.
+- `ProotEnvironment` self-test now checks `qwen`; the prebuilt marker is
+  `prebuilt-full-qwen`.
+- Packaging docs/checksum now point at the 176MB pack; APK is 183MB.
+
+### Verification
+
+- Native suite **109/109**, lint and assemble pass; frontend 82/82 and build
+  pass; backend 58/58 and version check pass.
+- Qwen Code `--version` / `--help` and a headless failure path were executed
+  under qemu-aarch64; MCP Filesystem Server answered a real `initialize`
+  JSON-RPC request under qemu. Real-device PRoot, Qwen live model calls and
+  MCP tool calls still require the user's arm64 phone test.
+
+## [1.8.0] - 2026-11-25
+
+### Added
+
+- **Offline Alpine development toolchain**: the Android APK now bundles a 123MB
+  Alpine 3.20 aarch64 rootfs with Node 20.15.1, npm 10.9.1, Python 3.12.13,
+  pip 24.0, Git 2.45.4, GCC 13.2.1, make 4.4.1 and the 62 packages needed to run
+  them. It is extracted to `filesDir/proot/rootfs` (~372MB) on first use; the
+  existing 9MB minirootfs remains the fallback when the pack is not present or
+  under Robolectric. This closes the “9MB empty shell” gap versus AnyClaw
+  (850MB) and OpenClaw standalone (27.7MB + 300MB bootstrap), while keeping the
+  app self-contained and Termux-free. `ProotEnvironment.bootstrap` detects the
+  `prebuilt-full` marker and skips network `apk add`; the self-test still runs
+  real `proot` checks for `node`, `npm`, `python3`, `pip3`, `git`, `gcc`, `make`.
+- **Competitor audit**: `docs/COMPETITOR-AUDIT.md` records public APK sizes,
+  what the bytes actually contain, the remaining gaps (multi-agent, local
+  models, glibc distro, LSP, MCP server, APK build pipeline) and a P0–P4 plan.
+- **Packaging**: dev rootfs asset is `.tar.gzip` so AGP does not auto-expand it
+  into a 372MB `.tar`; the APK is 131MB. The pack is not committed; a build
+  fetch script/checksum flow is documented separately.
+
+### Changed
+
+- Version single source moves to `1.8.0` / `180`; MCP clientInfo follows.
+- README/ROADMAP/POSITIONING describe the bundled toolchain and the new APK
+  footprint.
+
+### Verification
+
+- Native suite **107/107**, lint and assemble pass; frontend 82/82 and build
+  pass; backend 58/58 and version check pass.
+- The 372MB rootfs extraction and real-device PRoot/Node/Python execution still
+  require the user's arm64 phone test; see `docs/DEVICE-TEST.md`.
+
+## [1.7.0] - 2026-11-24
+
+### Added
+
+- **M1.17 Android workstation completion**: the native APK now has a PRoot environment manager (`GET /api/workspace/proot`, `POST /api/workspace/proot/bootstrap`, `GET /api/workspace/proot/selftest`) with background `apk add` for minimal (Node/Python/Git) or full (gcc/make/headers) profiles, real guest self-checks, and a workspace “Linux 环境” panel. Git gains `POST /api/workspace/git/clone` (http(s)/`file://`, target/empty-dir checks) and `POST /api/workspace/git/pull`; the Git panel gets clone/pull controls. MCP now supports stdio servers launched through PRoot (`command` + `args`, line-delimited JSON-RPC, process lifecycle), while the existing HTTP transport stays. `subagent` becomes a native read-only tool (only `list_dir`/`read_file`, headless writes denied, sub-session deleted after use), bringing the native tool count to 39. The workspace has an approval-audit panel over the existing append-only `/api/approvals/audit`. Packaging sets `android:extractNativeLibs="true"` + `jniLibs.useLegacyPackaging=true` so PRoot binaries land in `nativeLibraryDir`, and `syncWebDist` clears stale chunk files. Native suite **107/107**, frontend 82/82, backend 58/58. PRoot/stdio/subagent real-device execution remains the user's phone test; see `docs/DEVICE-TEST.md`.
+- **M1.16 native PRoot (1.6.x)**: arm64 APK now ships `libproot.so`, `libtalloc.so`, `libandroid-shmem.so` and `libproot-loader.so` from Termux packages (patched NEEDED `libtalloc.so`), plus Alpine 3.20 minirootfs in assets. First Linux terminal extracts the tar to `filesDir/proot/rootfs`, writes `/etc/resolv.conf`, and starts `proot -r rootfs -0 -w /root /bin/sh -i` through the same PTY. `NativeWorkspaceTest` covers asset extraction, `/bin/sh` symlink and executable bit; real-device PRoot launch still needs the user's phone test.
+- **M1.15 native PTY / MCP / workspace changeset (1.6.x)**: the APK now ships `libpty.so` for arm64-v8a and x86_64 (posix_openpt + fork + exec, no Termux), a minimal RFC6455 server in `NativeEngine`, and an xterm session pool that keeps a shell for 30s after disconnect. `features.pty` is true only when the JNI loader succeeds; otherwise the UI falls back to the command console. Native MCP speaks Streamable HTTP (`initialize` → `tools/list` → `tools/call`, `Mcp-Session-Id`, JSON or SSE responses), registers `mcp__server__tool` as danger tools, and exposes `GET /api/mcp` + `POST /api/mcp/refresh`. Workspace changes now have `POST /api/workspace/changes/undo-all`, and the change panel shows/undoes the whole set. `NativeWebSocketTest` (2), `McpClientTest` (1), `NativeWorkspaceTest` batch case; native suite 101/101. PTY binary must be rebuilt with NDK 27 using `app/src/main/cpp/pty.c`.
+- **M1.12 native Git via JGit (1.6.x)**: the APK now ships JGit 5.13.3 + slf4j-nop, so the native runtime has `git/init`, structured status, branch checkout, two-phase merge preview/commit/abort/undo with `refs/pocketmind/premerge/*`, and whole-file ours/theirs/manual conflict resolution. Init writes a `.gitignore` that hides app-private data, `.git` is denied from the workspace tree, and the UI gains “initialize repository”, “create branch”, and “commit all changes” actions. `POST /git/commit` stages the current tree only after the human presses the button; `.gitignore` keeps app-private files out. Native three-way block selection stays off (`git_blocks=false`) because diff3 is still Python-only. `NativeGitTest.kt` (9) + engine contract case; `p39` adds the commit round-trip. A follow-up adds native per-block conflict resolution (`HistogramDiff` base/ours/theirs, `git_blocks=true`).
+- **M1.13 task SSE (1.6.x)**: Python and native task managers expose `GET /api/workspace/tasks/{id}/stream`; running tasks push snapshots and a terminal `done` event, while the existing 1.5s polling stays for UIs. Python `p38` grows to 24 assertions; native `WorkspaceTasksTest` gains an SSE case.
+- **Mobile Dev Workspace (Phase 1)**: a file tree, CodeMirror 6 editor with
+  syntax highlighting, save-time unified diff, full-text search, Git status,
+  a stateless command console, and an xterm.js PTY terminal over WebSocket.
+  Workspace writes are jailed to `AGENT_WORKSPACE`; reads reuse the existing
+  file allowlist; saves carry `expected_mtime` conflict detection and back up
+  before overwriting. The tab appears only when `/api/workspace/info` is
+  available, so the native Kotlin runtime stays unaffected.
+- **Workspace plan**: `docs/DEV-WORKSPACE-FULL-PLAN.md` covers merge, adjust,
+  interrupt, and inspect/modify flows, plus a phased roadmap to PRoot.
+- **Workspace regression**: `smoke/p37_workspace_test.py` exercises the API,
+  path jail, command denial, and PTY round-trip.
+- **M1.1 code tools**: `edit_file` (exact replacement with unique-match guard),
+  `grep`, `glob`, `git_diff`, and `run_tests`; file writes are backed up and
+  approval cards show a unified diff before the user allows the change.
+- **M1.1 change/task panels**: human saves/deletes/create are recorded with
+  `change_id` and can be undone per file (undo refuses to clobber later edits).
+  Long commands run as cancellable background tasks with a persisted log.
+- **M1.1 PTY takeover**: a disconnected terminal keeps its shell for 30 seconds
+  and `session_id` reconnect attaches to the same process instead of spawning a
+  new one.
+- **M1.2 Git merge**: structured branch/status, checkout with dirty-worktree
+  protection, two-phase merge preview, ours/theirs/manual conflict resolution,
+  commit/abort, and patch check/apply. Repo roots are jailed to `AGENT_WORKSPACE`.
+- **M1.2 file locks**: per-path in-process locks serialize human saves, Agent
+  writes/deletes, undo, and conflict resolution; lock wait timeout returns 409,
+  with `expected_mtime` still covering cross-process changes.
+- **Approval hardening**: `auto` mode now still honors the global deny list, and
+  dangerous tools (`run_shell`, etc.) downgrade "always allow" to a single call
+  instead of persisting a tool-name-wide allow rule.
+- **M1.3 Agent Harness baseline**: per-turn wall-clock (`max_turn_seconds`),
+  consecutive duplicate-tool-call guard (`repeat_tool_limit`), malformed
+  tool-argument rejection (never fall back to `{}`), and a hard context-budget
+  fit that preserves assistant/tool pairs. Settings expose both new knobs.
+- **M1.3 atomic workspace writes**: `write_file` now writes to a same-directory
+  temp file, fsyncs, and `os.replace`s while preserving mode; it also accepts
+  `expected_mtime` so a stale read cannot overwrite a newer change.
+- **M1.3 coding tools**: Agent-facing `git_status`, `git_log`, `git_commit`,
+  `apply_patch` (dry-run by default), and `todo_read`. `git_commit` never runs
+  `git add -A`; it only commits staged content or one explicit path.
+- **M1.3 harness regression**: `smoke/p40_harness_test.py` (26 assertions)
+  covers budget, repeat guard, invalid JSON, atomic write, Git tools, and
+  `todo_read`; registered in `tests/run_all.sh`. The native `HarnessTest.kt`
+  adds 4 Robolectric cases (invalid JSON, repeat guard, turn wall-clock,
+  settings clamping); the native suite is now 86/86 across M1.4 skills, M1.5 permissions, M1.7 workspace REST, M1.8 workspace undo, M1.9 background tasks and M1.10 live output.
+- **M1.11 three-way block conflicts**: `conflict_blocks` uses `git merge-file --diff3` against index stages 1/2/3 and returns per-block ours/base/theirs; `POST /api/workspace/git/conflicts/blocks/resolve` requires a choice for every block, assembles the file and stages it. Workspace UI adds a per-block chooser; whole-file ours/theirs/manual stays. `p42_conflict_blocks_test.py` (8).
+- **M1.10 incremental task output**: Python and native task managers append stdout/stderr while the process runs instead of waiting for exit; the task panel's 1.5s poll now shows a live tail. Python `p38` adds a running-state assertion; native `WorkspaceTasksTest` adds one.
+- **M1.9 native workspace background tasks**: `POST /api/workspace/tasks` starts a command in the resolved workspace cwd, `GET /api/workspace/tasks` / `/tasks/{id}` expose status and a 30KB output snapshot, and `POST /api/workspace/tasks/{id}/cancel` kills the shell. Metadata is persisted under the hidden `workspace_tasks/` directory and trimmed to 100 tasks. Workspace UI re-enables the task panel on the native runtime. `WorkspaceTasksTest` (2) + engine contract coverage.
+- **M1.8 native workspace change log**: every native write/delete/mkdir now records a `workspace_changes.json` entry with a private backup, returns `change_id`, and exposes `GET /api/workspace/changes` + `POST /api/workspace/changes/{id}/undo`. Undo refuses when the file changed after the record (mtime ms + size), so a second edit is never silently overwritten; directory creates/deletes are handled too. Workspace UI re-enables the change panel on the native runtime. `WorkspaceChangesTest` (6) + engine contract coverage.
+- **M1.7 native workspace REST**: `NativeWorkspace` serves `info/tree/file/preview/search/mkdir/rename/delete/exec` over the app-private `filesDir`; config/db/checkpoint/audit paths are denied from tree/read/write, writes are atomic with `expected_mtime`, and `git/status` returns `available:false`. Workspace UI adapts: native runtime hides Git/changes/tasks, uses the command console instead of PTY. `NativeWorkspaceTest` (6) + engine contract case.
+- **M1.6 merge checkpoint**: `merge_preview` pins a `refs/pocketmind/premerge/*`
+ref before touching the worktree; `merge_commit` keeps it, `merge_abort` clears it,
+and `POST /api/workspace/git/merge/undo` resets a committed two-parent merge
+back to that ref. `p41` covers 15 cases (ref, query, commit, undo, abort, refusal).
+- **M1.5 runtime permission flow**: tools now return `permission_required` with
+the exact Android permission names; a `PermissionBroker` posts the system dialog
+from the foreground Activity, `/api/permissions` reports state, and the tool card
+shows a one-tap「授予权限」action (409 `no_activity` when backgrounded).
+- **M1.4 native skills directory**: the Kotlin engine scans
+  `filesDir/skills/<name>/SKILL.md`, parses frontmatter, injects only
+  name + description into the system prompt, exposes `read_skill` for on-demand
+  body reads, and `/api/skills` returns the real index. `SkillRegistryTest` (4)
+  plus two engine contract cases cover it; native tools are now 38.
+- **M1.3 harness documentation**: `docs/AGENT-HARNESS.md` records the 25-item
+  capability matrix and the boundaries of each new guard; `ARCHITECTURE.md`
+  points the loop diagram at it.
+
+## [1.6.2] - 2026-11-07
+
+### Fixed
+
+- **Android CI: the runner image no longer ships an Android SDK.** The current
+  `ubuntu-24.04` runner image contains no Android tooling at all (its README
+  lists nothing under "android"), so neither `sdkmanager` on PATH nor
+  `android-actions/setup-android@v3` can work — the latter had failed on all 16
+  runs. CI, Release and the CodeQL build now install `cmdline-tools`
+  (pinned `commandlinetools-linux-11076708`) from Google's official source and
+  add `platforms;android-35` + `build-tools;35.0.0` themselves, then export
+  `ANDROID_HOME` via `$GITHUB_ENV`.
+- **Security: the OSV job never even started** — its action ref
+  (`google/osv-scanner-action/osv-scanner-action@v2`) failed at "Set up job",
+  and the v1→v2 CLI had dropped the `--lockfile` flag anyway. Replaced with
+  `tests/check_osv.py`, which queries the same OSV dataset directly over its
+  official API for every pinned version in both lock files (PyPI + npm, 272
+  entries), needs no third-party action, and is runnable locally.
+- **Three real vulnerabilities found by that gate and fixed:**
+  `pytest 8.4.2 → 9.0.3` (GHSA-6w46-j5rx-g56g, dev dep; the `pytest>=8,<9` cap
+  was dropped), `dompurify 3.4.16 → 3.4.17` (3 GHSAs incl. SAFE_FOR_TEMPLATES
+  bypass), `undici 8.11.2 → 8.12.4` (8 GHSAs incl. TLS validation bypass; via
+  jsdom ^8.10.2 so a plain `npm update` sufficed). The OSV gate now reports
+  **zero known vulnerabilities across 272 pinned versions**, locally verified.
+- **dist freshness gate caught a real mistake**: bumping `dompurify` without
+  rebuilding `dist/` would have shipped the old sanitizer inside the APK. The
+  committed bundle is rebuilt and the gate passes again — exactly the scenario
+  this check exists for (the phone never builds dist).
+- **Coverage gate: retry-once for interpreter-crash flakes.** ~1 in 10 traced
+  runs dies during interpreter teardown with Windows status `0xC0000409` while
+  every assertion has already passed ("22 通过 / 0 失败", exit 3221226505).
+  The gate now separates assertion failures (hard fail, no retry) from
+  crash-after-all-pass (retry once, loudly reported). Verified live: the very
+  next local run hit the crash, retried, and passed. Backend CI on Linux had
+  failed and passed on identical commits — the same flake, now contained.
+- `agentd/web/dist` rebuilt and committed to match the new dependency set.
+
+## [1.6.1] - 2026-11-07
+
+### Fixed
+
+- **CI on Linux was red for every commit in history — now diagnosed and fixed.**
+  Discovered after push while closing out: every `CI` run on GitHub `main` had
+  failed, including v1.6.0's. Two independent root causes, both in environment
+  setup rather than application code:
+  - `requirements-lock.txt` was frozen on Windows and pinned `pywin32==312`
+    (Windows-only, no Linux distribution). `pip install` on Linux failed at
+    "Install dependencies (locked)". The pin now carries
+    `; sys_platform == "win32"`, so Windows stays pinned and Linux skips it.
+  - `android-actions/setup-android@v3` failed on every run against the current
+    `ubuntu-latest` image. Both CI and Release now use the runner's preinstalled
+    SDK directly (`sdkmanager --licenses` + install the three needed packages).
+  - Latent third bug caught in passing: the coverage gate needs the `coverage`
+    module, but `pytest-cov`/`coverage` were never in `requirements-dev.txt` or
+    the dev lock — the gate would have failed right after the install step was
+    fixed. Both added; the lock now installs and the full backend gate passes
+    from a clean venv built **only** from the lock files (52/52).
+- `security.yml`: osv-scanner v2 removed the `--lockfile` flag; scan targets are
+  now positional, matching the v2 CLI.
+- Local verification of this release: fresh venv from locks → install clean →
+  backend gate 52/52 → `check_version` and `check_locks` pass.
+
+## [1.6.0] - 2026-11-07
+
+### Added
+
+- **Context budget for the native engine** — `context.budget_tokens` now actually
+  works on Android. Tool results are truncated before entering the context
+  (6000 chars by default, scaled to 15% of the budget with a 60k hard cap) while
+  the database keeps the full text. History is trimmed by token estimate
+  (4 chars/token), dropping oldest-first but always keeping the system prompt
+  and the current user message, and never splitting an `assistant(tool_calls)` /
+  `tool` pair (that would 400 on OpenAI-compatible endpoints).
+  Without this, one `run_shell` producing 30 KB cost ~7.5k tokens **per turn**
+  for the rest of the session.
+- **API key encryption via Android Keystore.** `config.json` now stores the key
+  as `v1:` + AES-256-GCM ciphertext with the key material held in the TEE.
+  In-memory values stay plaintext so callers are unaffected; `/api/diagnostics`
+  reports `secret_storage: keystore-encrypted | plaintext-fallback` honestly
+  instead of pretending encryption succeeded.
+- **Approval audit log** — `files/audit/approvals.jsonl` (append-only, 1 MB
+  rotation) records time / session / tool / risk / decision for every approval,
+  including timeouts. Deliberately excludes tool arguments (they may contain
+  clipboard contents or phone numbers). Readable at `GET /api/approvals/audit`.
+  The project calls approvals its security boundary; now that claim is
+  auditable instead of living in memory.
+- **Scheduled jobs run headless.** When a job triggers a tool that needs
+  approval there is nobody to approve it, so the loop used to block for the
+  full 120 s timeout and then silently deny. It now denies immediately with an
+  explicit reason the user can act on.
+- **Cascade delete for sessions** — deleting a session now also removes its
+  archives, its jobs, its approval allow-list entries, and the checkpoint backup
+  files on disk. Previously the session vanished but the backups (and jobs that
+  would recreate it) stayed.
+- **Coverage gate** (`tests/check_coverage.py`): line coverage measured at
+  **46.4%**, floor set to 40% and ratcheted (raise-only). Every comparable
+  project surveyed has no coverage gate at all.
+- **Dependency locks** (`agentd/requirements-lock.txt`,
+  `requirements-dev-lock.txt`) plus `tests/check_locks.py`, which fails when a
+  direct dependency is added to `requirements.txt` without re-freezing. CI now
+  installs from the lock files.
+- **Release workflow** (`.github/workflows/release.yml`): pushing a `v*` tag
+  builds, tests, lints, verifies `versionName` matches the tag, runs
+  `apksigner verify` + `zipalign -c`, and publishes the APK with release notes.
+  Without keystore secrets it produces an explicitly-labelled unsigned build.
+- **Security workflow** (`.github/workflows/security.yml`): OSV dependency
+  scan, gitleaks full-history secret scan (runs on PRs too), and CodeQL for
+  Python and Kotlin/Java.
+- **Pre-commit hook** (`scripts/install-hooks.sh`): secret-shaped strings,
+  ruff, `tsc`, and version consistency — the fast checks, so CI failures
+  aren't discovered a round-trip later.
+- **Local DB migration tests** — v1 schema → current, asserting old sessions and
+  messages survive and the new tables are usable.
+
+### Changed
+
+- Bug and feature issue templates converted to GitHub Issue Forms (required
+  fields: runtime, version, device, repro steps).
+- Added `CODEOWNERS` (security-sensitive paths pinned) and a root `AGENTS.md`
+  with the non-negotiable rules for both AI assistants and humans.
+- `docs/COMPETITORS.md` corrected: it claimed 59% line coverage against a 90%
+  red line; the measured value was never that, and no gate existed. Now states
+  the measured number and points at the enforced floor.
+
+### Fixed
+
+- Dependabot now also covers Gradle and Docker ecosystems (previously only
+  Actions/npm/pip).
+
+## [1.5.2] - 2026-11-06
+
+### Security
+
+- **`read_file` / `list_dir` / `write_file` / `delete_file` could reach the
+  app's own credentials.** `read_file` is a `safe`-tier tool, which by design
+  never raises an approval prompt, and it was scoped to the whole `filesDir` —
+  the same directory that holds `config.json` (plaintext LLM API key) and
+  `rules.json` (which dangerous tools the user permanently allowed). A single
+  injected web page or SMS could therefore read the key silently and ship it out
+  with the next model request. The native engine now rejects `config.json`,
+  `rules.json`, `pocketmind.db` and the `checkpoints/` backup directory for read,
+  list, write and delete alike; the fix is locked by
+  `read_file 不能读到 config_json 里的 API Key`, which fails if the deny list is
+  removed (mutation-verified).
+
+## [1.5.1] - 2026-11-06
+
+### Fixed
+
+- **Two endpoints the frontend called but the native engine never implemented.**
+  `GET /api/sessions/search` and `POST /api/sessions/{sid}/compact` returned 404
+  in the standalone APK, so the session drawer's full-text search (including
+  tool output and tool-call arguments) and the "compress history" button were
+  silently dead. Both are now real: LIKE-based search across sessions with the
+  same `matched` labels as Python (`message` / `tool_output` / `tool_call`), and
+  archive-based compaction that keeps the last N messages, emits a summary, and
+  advances the `archived_upto` watermark so a second press does not re-summarise
+  the same range.
+- **Compaction summaries are actually injected.** A new `archives` table stores
+  the rolling summaries and `AgentLoop` prepends them to the system prompt;
+  without this, "compress" would have hidden messages while the model still
+  forgot them.
+- **`ApiContract` described a runtime that no longer existed.** It still listed
+  chat/tools/sessions/jobs as unimplemented. Rewritten to match reality and
+  backed by a new contract self-check test that probes every endpoint in the
+  list and fails if any returns `not_implemented`.
+
+### Changed
+
+- README (both languages): tool counts corrected (37 native / 41 Termux =
+  39 built-in + 2 runtime), the Termux-only list narrowed to MCP / Telegram /
+  skills / subagent, and the scheduler section now states what makes it real
+  (Doze survival, reboot re-arm, next-occurrence scheduling).
+
+## [1.5.0] - 2026-11-06
+
+### Added
+
+- **Native scheduler — the APK no longer needs Termux for timed jobs.** Jobs and
+  recipes are back on the native engine: `GET/POST /api/jobs`,
+  `PUT/DELETE /api/jobs/{id}`, `POST /api/jobs/{id}/run`, `GET /api/recipes`,
+  `POST /api/recipes/{id}/apply`. Triggers are `AlarmManager` alarms
+  (`setExactAndAllowWhileIdle`, degrading to `setAndAllowWhileIdle` when
+  `SCHEDULE_EXACT_ALARM` is not granted on Android 12+), so a job still fires
+  after the screen locks. A 5-field cron parser (ranges, lists, steps),
+  interval and one-shot triggers are supported; conditions stay
+  `battery < N`. Firing re-arms the next occurrence, and `BOOT_COMPLETED`
+  replays all alarms after a reboot — the case that silently killed schedules
+  before.
+- **Camera and speech-tool honesty.** `take_photo` now launches the system
+  camera with a MediaStore output URI (works from a background service without
+  pulling in AndroidX), saving into `Pictures/PocketMind`. `speech_to_text`
+  still cannot run headless — it needs foreground mic focus — but now says so
+  in actionable terms instead of a generic "not implemented".
+- **Native `run_shell`.** `/system/bin/sh -c` with a 300 s cap, 30 KB output
+  truncation, separate stdout/stderr capture and explicit `exit_code`. It runs
+  as the app's own uid: no root, no `pkg`/`apt`, no busybox set. This is a real
+  shell, not the previous `capability_unavailable` stub, and the diagnostics
+  endpoint reports it as `restricted` rather than pretending it is Termux.
+- **Checkpoints and undo.** `write_file` (overwrite) and `delete_file` back up
+  the original into `files/checkpoints` before acting; the tool result carries
+  `_ckpt`, the agent strips it into the `checkpoints` table and emits
+  `undoable: true`, and `POST /api/undo` restores the file. Repeat undos are
+  rejected. This closes the gap where a native file edit was irreversible.
+- Ten new Robolectric contract tests (41 total): jobs CRUD and expression
+  validation, recipe listing/apply, run-now delivery into the target session,
+  undo round-trip, and real `run_shell` execution with exit-code reporting.
+
+### Fixed
+
+- `scan_wifi` would have thrown `SecurityException` on a device: the manifest
+  was missing `ACCESS_WIFI_STATE`. Lint caught it; the permission is now
+  declared.
+- `NativeEngine.urlDecode` called `URLDecoder.decode(String, Charset)`, which
+  requires API 33 while `minSdk` is 26 — `NoSuchMethodError` on older devices.
+  Switched to the `charsetName` overload.
+- Declared `uses-feature required="false"` for camera, telephony and WiFi so
+  Play does not filter out tablets and ChromeOS devices that lack them.
+- `Store` schema moved to v2 with an `onUpgrade` path; v1 databases upgrade in
+  place instead of crashing on the missing `jobs`/`checkpoints` tables.
+
+### Notes
+
+- Still Python-only by design: MCP, Telegram gateway, skills directory, and
+  subagent. The native engine keeps returning explicit
+  `capability_unavailable` for those rather than faking success.
+- `set_wifi` and `tts_offline` are **not** planned for the native engine:
+  Android 10+ forbids apps from toggling WiFi, and offline TTS needs a
+  multi-hundred-MB model that would triple the APK. Both stay Termux features.
+- No physical-device run yet. The gate is 41 Robolectric tests + clean lint +
+  a debug APK build on the Windows host; the AVD cannot start (no nested
+  virtualisation).
+
+## [1.4.0] - 2026-11-03
+
+### Added
+
+- **Kotlin native engine — the APK now works standalone.** The shipped APK no
+  longer requires Termux, Termux:API or the in-Termux Python deployment. A
+  foreground service (`NativeEngineService`) runs the whole agent in-process:
+  loopback HTTP/SSE with one-time navigation grants and HttpOnly cookie
+  sessions (Slice 2 contract preserved), SQLite storage for sessions/messages/
+  knowledge/todos/facts, settings with the same masking/merge semantics, and
+  the agent loop (streaming OpenAI-compatible client, tool-call loop, Plan/Act,
+  server-enforced approvals with the five decisions and global allow/deny
+  rules, per-session queueing and stop).
+- **26 native tools** replacing their termux-api counterparts via Android APIs:
+  battery, clipboard, notifications, toast, vibrate, torch, volume/brightness,
+  sensors, WiFi info/scan, location, SMS send/read, dial (via ACTION_DIAL —
+  the user keeps the final confirm), TTS, app-private file ops, download,
+  knowledge base, facts, todos, web search/read with the same SSRF guard.
+  `run_shell` is registered but returns a structured
+  `capability_unavailable` — never a silent fake success.
+- **Honest degradation surface**: `/api/diagnostics` and `/api/tools` report
+  real availability; jobs/recipes/undo/skills return empty sets or explicit
+  `capability_unavailable` until their slices land.
+- The web UI ships inside the APK as build assets (`syncWebDist` gradle task),
+  so the same React front end runs against the native engine unchanged.
+- **Robolectric engine contract tests** (12 cases) lock the whole loop:
+  navigation-grant single use, cookie auth, settings masking round-trip, chat
+  SSE event sequence, tool auto-execution, approval flow end-to-end, chat-mode
+  denial, export `format_version`, and fail-closed 503 on unimplemented paths.
+
+### Changed
+
+- MainActivity is native-first: it binds the engine service and loads the
+  granted document; the Termux self-check flow remains as a fallback path and
+  the legacy bridge stays untouched for Termux users.
+- The docs-based Kotlin spike (Slice 2) is now the shipped runtime; the
+  `RUN_COMMAND` deployment path is no longer the primary onboarding.
+
+### Notes
+
+- scheduler (jobs/recipes), MCP stdio, Telegram gateway and checkpoints/undo
+  remain Python-side features; the native engine degrades them explicitly.
+  See ROADMAP for the 1.5 slices.
 
 ## [1.6.2] - 2026-11-07
 
