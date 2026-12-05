@@ -9,6 +9,28 @@ Release mechanics are documented in [docs/VERSIONING.md](docs/VERSIONING.md).
 > Entries from 1.2.1 onward are written in English. Entries for 1.2.0 and earlier
 > are preserved verbatim in their original language as a historical record.
 
+## [1.9.10] - 2026-12-05
+
+### Changed
+
+- **Injectable lifecycle**: the FastAPI lifespan closure moved out of
+  `create_app()` into `agentd/lifecycle.py`. `build_lifespan(LifecycleDeps)`
+  takes store/scheduler getters, settings, approval, Telegram overrides and
+  state setters, so startup and shutdown can be exercised with fakes without
+  booting the whole application.
+- Startup order is preserved: store → profile → skills → Mem0 → checkpoint →
+  recipes → scheduler → MCP → Telegram; shutdown runs in reverse. Every existing
+  degradation boundary still swallows the same class of errors.
+- `main.py` shrinks from 794 to 661 lines; the lifecycle module is 221 lines.
+  Route getters still read mutable module state, so tests that replace
+  `M.store` / `M.MOCK` / `M.runs` keep working.
+
+### Tests
+
+- New `smoke/p43_lifecycle_test.py` injects a fake store and scheduler and
+  asserts startup/setup/shutdown ordering plus state write-back.
+- Backend gate: 59 / 59, security 47 / 47, p14 65 / 65, p37 13 / 13, MCP 15 / 15.
+
 ## [1.9.9] - 2026-12-05
 
 ### Changed

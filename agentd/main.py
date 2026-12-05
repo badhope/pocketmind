@@ -15,8 +15,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
-import logging
 import os
 import re
 from contextlib import asynccontextmanager
@@ -30,14 +28,12 @@ from fastapi.staticfiles import StaticFiles
 from .agent import Agent
 from .approval import ApprovalCenter
 from .config import Settings
-from .mcp import mcp_tool_risk
 from .memory import Store
 from .notify import notify
 from .profile_memory import ProfileMemory
 from .skills import SkillRegistry
-from .tools import Tool, register
 
-VERSION = "1.9.9"
+VERSION = "1.9.10"
 APP_NAME = "口袋智灵"
 
 # 导出格式版本（/api/export 的 format_version 字段）。
@@ -289,22 +285,6 @@ async def run_agent_for_job(session_id: str, message: str) -> None:
     await run_agent(session_id, message)
 
 
-# ---------- Recipe 预设配方（config/recipes.json） ----------
-# 在 lifespan 启动时一次性读入内存，避免在 async 路由里做阻塞的文件读取。
-RECIPES: list[dict] = []
-
-
-def _load_recipes() -> None:
-    """从仓库根 config/recipes.json 读入预设配方；缺失/损坏时置空列表。"""
-    global RECIPES
-    p = Path(__file__).resolve().parent.parent / "config" / "recipes.json"
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        RECIPES = [r for r in data if isinstance(r, dict)] if isinstance(data, list) else []
-    except Exception:  # noqa: BLE001 —— 配方缺失不阻塞服务
-        RECIPES = []
-
-
 # 从 settings 导入的 validate_job_payload / masked_settings 不再在本文件定义，
 # 而是退居 routes 子包（可被独立单测直接 import）。
 def create_app() -> FastAPI:
@@ -318,160 +298,47 @@ def create_app() -> FastAPI:
     # 同时注册到模块全局（供 /api/health 探活）
     global _scheduler
     _scheduler = scheduler_svc
-    mcp_hub = None
+    from . import lifecycle
 
-    @asynccontextmanager
-    async def lifespan(app: FastAPI):
-        """FastAPI 生命周期：替代已弃用的 @app.on_event。
+    # 路由/AT 运行期要读的全局由 lifespan 回写；用 setter 保持测试可直接替换 M.store。
+    def _set_profile(value):
+        global profile
+        profile = value
 
-        启动顺序：异步存储建连 → 恢复定时任务调度 → 接入 MCP 服务器；
-        关闭顺序：停调度 → 断 MCP → 关异步存储。
-        """
-        nonlocal mcp_hub
-        await store.start()  # P1-5：异步引擎建连 + WAL + 建表/回填
-        # 按 memory.retention_days 清理过期记忆/消息（0 = 永久保留）
-        try:
-            mem_cfg = settings_mgr.memory_cfg()
-            # FTS 回填批量跟随配置（小屏/慢存储可调小，减少启动卡顿）
-            store.fts_page_size = int(mem_cfg.get("fts_page_size", 50) or 50)
-            await store.cleanup_expired(int(mem_cfg.get("retention_days", 0) or 0))
-        except Exception:  # noqa: BLE001 —— 清理失败不影响启动
-            pass
-        # ---- 结构化长期记忆（USER.md / FACT.md / JOURNAL.jsonl）----
-        global profile, skills
-        profile = ProfileMemory(settings_mgr.path.parent / "memory")
-        try:
-            profile.register_tools()  # remember_fact（risk=write，经审批）
-        # aqg: top-level boundary —— 失败仅降级本能力
-        except Exception as e:  # noqa: BLE001
-            logging.getLogger(__name__).warning("remember_fact 工具注册失败（%s）", e)
-        # ---- Skills：SKILL.md 渐进披露（目录不存在 = 空注册表，不报错）----
-        skills = SkillRegistry(settings_mgr.path.parent / "skills")
-        try:
-            skills.register_tool()  # read_skill 工具（skill 数为 0 时也注册，便于用户放目录后立即生效）
-        # aqg: top-level boundary —— 失败仅降级本能力
-        except Exception as e:  # noqa: BLE001
-            logging.getLogger(__name__).warning("read_skill 工具注册失败（%s）", e)
-        # ---- Mem0 本地记忆（可选：未配置/依赖缺失时静默跳过）----
+    def _set_skills(value):
+        global skills
+        skills = value
+
+    def _set_mem0(value):
         global mem0
-        try:
-            from .mem0_memory import create_mem0
-            mem0 = create_mem0(settings_mgr, settings_mgr.path.parent / "mem0")
-            if mem0 is not None and mem0.enabled():
-                print(f"[agentd] Mem0 本地记忆已启用（embed={mem0._embedding_model}）")
-            else:
-                mem0 = None
-                print("[agentd] Mem0 未启用（pip install mem0ai chromadb fastembed；或在 settings.mem0.enabled=true）")
-        except Exception as e:  # noqa: BLE001 —— 不影响主服务
-            mem0 = None
-            print(f"[agentd] Mem0 初始化失败（不影响主服务）: {e}")
-        # 共享 CheckpointStore：整个进程复用一条连接，避免每次文件工具/undo/删会话
-        # 都新建 aiosqlite 连接（CREATE TABLE + commit + dispose 的开销）
-        from .checkpoints import CheckpointStore, set_shared
+        mem0 = value
 
-        cs = CheckpointStore(settings_mgr.path.parent / "checkpoints.db")
-        await cs.start()
-        set_shared(cs)
-        _load_recipes()  # 读入预设配方（内存缓存，避免路由内阻塞读文件）
-        scheduler_svc.start()
-        # ---- MCP Client Hub：旧 server.mcp 与 mcp_client.servers 共用一条生命周期 ----
-        try:
-            from .mcp_client import init_mcp_client  # noqa: E402 — 失败时不阻塞启动
-            legacy: list[dict] = []
-            if not MOCK:
-                for cfg in settings_mgr.get().get("server", {}).get("mcp", []) or []:
-                    if isinstance(cfg, dict) and cfg.get("command"):
-                        legacy.append({**cfg, "name": str(cfg.get("name") or "mcp")})
-            hub = init_mcp_client(settings_mgr.mcp_client_cfg(), legacy)
-            if hub is not None:
-                mcp_hub = hub
-                connected = await hub.connect_all()
-                logging.getLogger(__name__).info("MCP 客户端已连接 %d/%d 个外部服务", connected, hub.server_count)
-                # 把外部 MCP Server 的工具注册进工具注册表（统一纳入审批）
-                for tool in await hub.collect_tools():
-                    tname = str(tool.get("name", ""))
-                    if "." not in tname:
-                        continue
-                    server = str(tool.get("server") or tname.split(".", 1)[0])
-                    tool_real = tname.split(".", 1)[1]
-                    full = f"mcp__{server}__{tool_real}"
-
-                    async def _mcp_client_handler(server=server, tool_real=tool_real, hub=hub, **kwargs):
-                        return await hub.call(f"{server}.{tool_real}", kwargs)
-
-                    register(Tool(
-                        name=full,
-                        description=f"[MCP:{server}] {(tool.get('description') or tool_real)[:160]}",
-                        parameters=tool.get("input_schema") or {"type": "object", "properties": {}},
-                        # 风险按 MCP 注解分级（详见 mcp_tool_risk）：
-                        # destructiveHint→danger；readOnlyHint 不降级，外部工具最低 write
-                        risk=mcp_tool_risk(tool.get("annotations")),
-                        handler=_mcp_client_handler,
-                        summary=f"MCP {server} · {tool_real}",
-                        timeout=60,
-                        group="mcp",
-                    ))
-        except Exception as exc:  # noqa: BLE001
-            logging.getLogger(__name__).warning("MCP 客户端初始化失败（%s）", exc)
-
-        # ---- Telegraph ----
+    def _set_tg_gateway(value):
         global tg_gateway
-        try:
-            from .telegram_gateway import TelegramGateway, should_start
+        tg_gateway = value
 
-            srv = settings_mgr.get().get("server", {})
-            token = TG_TOKEN or str(srv.get("tg_token", ""))
-            chat_id = TG_CHAT_ID or str(srv.get("tg_chat_id", ""))
-            if should_start(token, chat_id):
-                tg_gateway = TelegramGateway(
-                    token=token,
-                    chat_id=chat_id,
-                    store=store,
-                    settings=settings_mgr,
-                    approval=approval,
-                    mock=MOCK,
-                )
-                await tg_gateway.start()
-                print(f"[agentd] Telegram gateway 已启动（chat_id={chat_id}）")
-            else:
-                print("[agentd] 未配置 Telegram token/chat_id，跳过 Telegram gateway")
-        except ImportError:
-            print(
-                "[agentd] 未安装 python-telegram-bot，跳过 Telegram gateway（pip install python-telegram-bot）"
-            )
-        except Exception as e:  # noqa: BLE001 —— gateway 起不来绝不拖垮主服务
-            print(f"[agentd] Telegram gateway 启动失败（不影响主服务）: {e}")
-        yield
-        # ---- 关闭 ----
-        if tg_gateway is not None:
-            try:
-                await tg_gateway.stop()
-            except Exception:  # noqa: BLE001
-                pass
-        scheduler_svc.shutdown()
-        try:
-            from .workspace_tasks import get_manager
-            await get_manager().shutdown()
-        except Exception:  # noqa: BLE001 —— 清理后台任务失败不阻塞关闭
-            pass
-        try:
-            from .workspace_terms import get_hub
-            await get_hub().shutdown()
-        except Exception:  # noqa: BLE001 —— 清理 PTY 失败不阻塞关闭
-            pass
-        # MCP Client 关闭
-        try:
-            from .mcp_client import shutdown_mcp_client
-            await shutdown_mcp_client()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            set_shared(None)
-            await cs.close()
-        except Exception:  # noqa: BLE001
-            pass
-        if store is not None:
-            await store.close()  # P1-5：关闭异步引擎连接
+    mcp_hub: Any = None
+
+    def _set_mcp_hub(value):
+        nonlocal mcp_hub
+        mcp_hub = value
+
+    lifespan = lifecycle.build_lifespan(
+        lifecycle.LifecycleDeps(
+            settings=settings_mgr,
+            approval=approval,
+            get_store=lambda: store,
+            scheduler=scheduler_svc,
+            is_mock=lambda: MOCK,
+            get_tg_token=lambda: TG_TOKEN,
+            get_tg_chat_id=lambda: TG_CHAT_ID,
+            set_profile=_set_profile,
+            set_skills=_set_skills,
+            set_mem0=_set_mem0,
+            set_tg_gateway=_set_tg_gateway,
+            set_mcp_hub=_set_mcp_hub,
+        )
+    )
 
     app = FastAPI(title=APP_NAME, version=VERSION, lifespan=lifespan)
 
@@ -547,7 +414,7 @@ def create_app() -> FastAPI:
         run_agent=run_agent,
         new_run=_new_run,
         checkpoint=_checkpoint_session,
-        get_recipes=lambda: RECIPES,
+        get_recipes=lambda: lifecycle.RECIPES,
         version=VERSION,
         app_name=APP_NAME,
         export_format_version=EXPORT_FORMAT_VERSION,
