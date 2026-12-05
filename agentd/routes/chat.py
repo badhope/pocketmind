@@ -7,12 +7,16 @@ import json
 from fastapi import APIRouter, HTTPException, Request
 from sse_starlette.sse import EventSourceResponse, ServerSentEvent
 
+from ..run_context import RunContext
 from .deps import ApiDeps
 
 
 def sse_event(ev: dict) -> ServerSentEvent:
-    """把事件 dict 编码成与原手写 SSE 逐字节一致的帧。"""
-    return ServerSentEvent(data=json.dumps(ev, ensure_ascii=False), sep="\n")
+    """把事件 dict 编码成 SSE 帧；有 seq 时同步写 id:，便于按 Last-Event-ID 排查。"""
+    sid = str(ev["seq"]) if isinstance(ev.get("seq"), int) else None
+    return ServerSentEvent(
+        data=json.dumps(ev, ensure_ascii=False), id=sid, sep="\n"
+    )
 
 
 def build_router(deps: ApiDeps) -> APIRouter:
@@ -40,15 +44,17 @@ def build_router(deps: ApiDeps) -> APIRouter:
             sid = session_id
 
             async def queued_sse():
-                # 事件字段与原手写 SSE 完全一致，仅改用 sse-starlette 编码
-                yield sse_event({"type": "session", "session_id": sid})
-                yield sse_event(
+                # 排队响应同样是一次独立 run：必须带 run_id/seq，否则前端
+                # 事件折叠与日志无法与主 run 使用同一契约。
+                qctx = RunContext(session_id=sid)
+                yield sse_event(qctx.decorate({"type": "session", "session_id": sid}))
+                yield sse_event(qctx.decorate(
                     {
                         "type": "queued",
                         "message": "上一轮回复还在进行中，这条已排队，完成后自动执行",
                     }
-                )
-                yield sse_event({"type": "done", "stop_reason": "queued"})
+                ))
+                yield sse_event(qctx.decorate({"type": "done", "stop_reason": "queued"}))
 
             return EventSourceResponse(
                 queued_sse(),

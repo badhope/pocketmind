@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import os
 import re
 from contextlib import asynccontextmanager
@@ -34,8 +35,19 @@ from .profile_memory import ProfileMemory
 from .run_context import RunContext
 from .skills import SkillRegistry
 
-VERSION = "1.9.16"
+VERSION = "1.9.17"
 APP_NAME = "口袋智灵"
+
+
+def _safe_error_message(err: object, limit: int = 200) -> str:
+    """错误信息脱敏：API Key、token、内部数据路径不能进 SSE/通知/历史。"""
+    text = str(err)[:limit]
+    text = re.sub(r"(api_key|token|secret|password)=[^\s&]+", r"\1=***", text, flags=re.IGNORECASE)
+    text = re.sub(r"/data/[^\s]+", "/data/***", text)
+    # 常见 Bearer / sk- 前缀
+    text = re.sub(r"(Bearer\s+)[A-Za-z0-9._-]+", r"\1***", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bsk-[A-Za-z0-9_-]{12,}", "sk-***", text)
+    return text
 
 # 导出格式版本（/api/export 的 format_version 字段）。
 # 只在「读取语义发生变化、旧版导入器会误解数据」时递增；纯增量字段（新增顶层键）
@@ -236,15 +248,21 @@ async def run_agent(session_id: str, message: str) -> None:
         _notify_bg("口袋智灵", "已停止")
         raise
     except Exception as e:  # noqa: BLE001 —— 服务端兜底，不能静默
+        # SSE、通知与历史三处都必须脱敏，不能只处理通知。
+        err_safe = _safe_error_message(e, 240)
         run = runs.get(session_id)
         if run:
-            _push_event(run, {"type": "error", "message": str(e)})
-        # 异常信息可能含 API Key/内部路径，须脱敏后再通知
-        err_raw = str(e)[:120]
-        err_safe = re.sub(r'(api_key|token|secret|password)=[^\s&]+', r'\1=***', err_raw, flags=re.IGNORECASE)
-        err_safe = re.sub(r'/data/[^\s]+', '/data/***', err_safe)
-        err_safe = err_safe[:80]
-        _notify_bg("口袋智灵 · 出错", err_safe)
+            _push_event(run, {"type": "error", "message": err_safe})
+        # 只推 SSE 不落库，刷新后用户只剩自己的消息、看不到失败原因。
+        if store is not None:
+            try:
+                await store.add_message(
+                    session_id, "assistant", f"（本轮执行失败：{err_safe}）",
+                    {"error": True},
+                )
+            except Exception as db_err:  # noqa: BLE001 —— 落库失败不能掩盖原始错误
+                logging.getLogger(__name__).warning("写入失败消息失败: %s", db_err)
+        _notify_bg("口袋智灵 · 出错", err_safe[:80])
     finally:
         # 关闭本 chat 的 LLM 连接池（AsyncOpenAI 内部 httpx client，防 FD 泄漏）
         if agent is not None:

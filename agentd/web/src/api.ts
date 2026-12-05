@@ -200,7 +200,7 @@ export interface TokenUsage {
   estimated?: boolean;
 }
 
-export type ChatEvent =
+export type ChatEvent = { run_id?: string; seq?: number } & (
   | { type: "session"; session_id: string }
   | { type: "text"; text: string }
   | { type: "thinking"; text: string }
@@ -224,7 +224,8 @@ export type ChatEvent =
   // Plan 模式：模型给出执行计划，等待用户批准（随后 done 的 stop_reason="plan" 表示本轮就此停住）
   | { type: "plan"; plan: string; tool_calls: Array<{ name: string; arguments: unknown }> }
   | { type: "done"; stop_reason: string; usage?: TokenUsage }
-  | { type: "error"; message: string };
+  | { type: "error"; message: string }
+);
 
 /** 审批决策：一次 / 本会话始终 / 全局始终 / 一次拒绝 / 全局始终拒绝。 */
 export type ApprovalDecision =

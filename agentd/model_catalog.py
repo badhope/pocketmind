@@ -19,6 +19,10 @@ from typing import Any, cast
 MAX_CONTEXT_BUDGET = 200_000
 # 自动预算只使用窗口的 3/4：给系统提示、工具 schema 和输出留余量。
 AUTO_BUDGET_RATIO = 0.75
+# 输出预留 1/4：输入预算(75%) + 输出(25%) = 100% 窗口。端点仍有自己的
+# 采样上限；这里只防止用户把 max_tokens 设得比窗口还大，发出必 400 的请求。
+OUTPUT_BUDGET_RATIO = 0.25
+MAX_OUTPUT_TOKENS = 65_536
 # 未知模型/自定义端点的保守窗口。32K 对手机端足够，也不会把 128K 模型
 # 误当成无限窗口而发出超限请求。
 GENERIC_CONTEXT_WINDOW = 32_768
@@ -166,14 +170,31 @@ def resolve_model_profile(cfg: dict[str, Any] | None) -> ModelProfile:
 def effective_context_budget(requested: int | None, profile: ModelProfile) -> int:
     """把 `context.budget_tokens` 换算成真正使用的预算。
 
-    显式正数 = 用户选择，原样保留（上限 200K）；
-    0/None = 自动：按模型窗口的 75% 计算，至少 4096，最多 200K。
+    显式正数也不能超过模型窗口的 75%：给输出留出 25%，否则 32K 模型
+    配 200K 预算会把请求直接顶成 400。0/None = 自动，按窗口 75% 计算。
     """
     try:
         req = int(requested or 0)
     except (TypeError, ValueError):
         req = 0
-    if req > 0:
-        return min(req, MAX_CONTEXT_BUDGET)
     auto = int(profile.context_window * AUTO_BUDGET_RATIO)
-    return max(4096, min(auto, MAX_CONTEXT_BUDGET))
+    auto = max(4096, min(auto, MAX_CONTEXT_BUDGET))
+    if req > 0:
+        return min(req, auto)
+    return auto
+
+
+def effective_output_tokens(requested: int | None, profile: ModelProfile) -> int:
+    """输出上限：用户配置 × 窗口 25% × 全局 64K 硬顶。
+
+    只限制「一次响应最多生成多少」，不改变输入预算。请求体本身仍由
+    ``fit_context`` 按输入预算裁剪，两者合计不会超过模型窗口。
+    """
+    try:
+        req = int(requested or 0)
+    except (TypeError, ValueError):
+        req = 4096
+    if req <= 0:
+        req = 4096
+    reserve = int(profile.context_window * OUTPUT_BUDGET_RATIO)
+    return max(256, min(req, max(256, reserve), MAX_OUTPUT_TOKENS))

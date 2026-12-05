@@ -191,7 +191,18 @@ const _storeCreator: StateCreator<AgentStore, [], []> = (set, get) => {
         "引用结果时给出链接。若搜索失败，如实说明失败原因，不要编造。]\n\n" + text
       : text;
     try {
+      // SSE 断线/重连或后端重复投递时，同 run 的旧 seq 不能再次折叠进 UI。
+      let lastRunId = "";
+      let lastSeq = 0;
       await api.sseChat(sessionId, outgoing, (ev) => {
+        if (typeof ev.run_id === "string" && typeof ev.seq === "number") {
+          if (ev.run_id === lastRunId && ev.seq <= lastSeq) return;
+          if (ev.run_id !== lastRunId) {
+            lastRunId = ev.run_id;
+            lastSeq = 0;
+          }
+          lastSeq = Math.max(lastSeq, ev.seq);
+        }
         // 后端可能在首帧才返回真实 session_id（新建会话时），同步更新
         if (ev.type === "session" && ev.session_id !== get().sessionId) {
           set({ sessionId: ev.session_id });

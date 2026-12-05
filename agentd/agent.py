@@ -18,11 +18,16 @@ from . import metrics as _m
 from . import permissions
 from .config import Settings
 from .diff_preview import preview_tool_call
-from .harness import TurnGuard, estimate_tools, fit_context
+from .harness import TurnGuard, estimate_tools, fit_context, unique_tool_ids
 from .mem0_memory import Mem0Memory
 from .memory import Store
 from .mock_llm import MockLLM
-from .model_catalog import effective_context_budget, is_reasoning_model, resolve_model_profile
+from .model_catalog import (
+    effective_context_budget,
+    effective_output_tokens,
+    is_reasoning_model,
+    resolve_model_profile,
+)
 from .reasoning import (
     NONE,
     attach,
@@ -98,6 +103,19 @@ def _should_compress(est_tokens: int, budget_tokens: int, threshold: float,
     if not auto or budget_tokens <= 0:
         return False
     return est_tokens >= int(budget_tokens * float(threshold))
+
+
+def _split_for_archive(history: list[dict], keep: int) -> tuple[list[dict], list[dict]]:
+    """按「不拆散 assistant(tool_calls) + tool 响应块」切分归档窗口。
+
+    直接 history[:-keep] 可能把 tool 响应留在新窗口开头，或把 assistant 的
+    tool_calls 留在旧窗口结尾，两者都会让发给模型的上下文出现孤立 tool 消息。
+    切点落在 tool 上时回退到发起它的 assistant；宁可少归档一条。
+    """
+    split = min(len(history), max(0, len(history) - max(0, keep)))
+    while split > 0 and split < len(history) and history[split].get("role") == "tool":
+        split -= 1
+    return history[:split], history[split:]
 
 
 def _trim(messages: list[dict], maxn: int = MAX_CONTEXT) -> list[dict]:
@@ -226,6 +244,8 @@ class Agent:
         self._last_reasoning_details: list[dict] = []
         # 本轮（一次 chat 调用）的累计用量：多轮 tool loop 逐轮累加，结束时随 done 下发
         self._turn_usage: dict = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        # 当前 _loop 的 TurnGuard；子代理用它把 token 计入父级上限。
+        self._turn_guard: TurnGuard | None = None
 
     async def _memory_context_block(self, message: str, session_id: str, search_limit: int) -> list[dict]:
         """检索并组装「相关历史记忆 + 分页摘要」两个 system 块。
@@ -290,13 +310,17 @@ class Agent:
             logger.warning("孤立工具调用恢复失败: %s", e)
 
         history = await self.store.get_messages(session_id)
+        # 分页取最近 200 条时，窗口边界可能正好落在 assistant(tool_calls) 之后：
+        # 开头的 tool 消息没有对应 assistant，API 会直接 400。丢掉孤立的开头 tool。
+        while history and history[0].get("role") == "tool":
+            history.pop(0)
         if auto_compress and history:
             llm_for_archive = self._summarizer()
             if _should_compress(_estimate_tokens(history), budget_tokens, compress_threshold,
                                 auto=auto_compress):
                 keep = max(10, len(history) // 3)
                 if len(history) > keep:
-                    old_msgs, history = history[:-keep], history[-keep:]
+                    old_msgs, history = _split_for_archive(history, keep)
                     try:
                         await self.store.archive_messages(
                             session_id, old_msgs, mem_cfg, llm_client=llm_for_archive
@@ -304,7 +328,7 @@ class Agent:
                     except Exception as e:  # noqa: BLE001
                         logger.warning("预算触发归档失败: %s", e)
             if len(history) > MAX_HISTORY_WINDOW:
-                old_msgs, history = history[:-MAX_HISTORY_WINDOW], history[-MAX_HISTORY_WINDOW:]
+                old_msgs, history = _split_for_archive(history, MAX_HISTORY_WINDOW)
                 try:
                     await self.store.archive_messages(
                         session_id, old_msgs, mem_cfg, llm_client=llm_for_archive
@@ -325,7 +349,10 @@ class Agent:
                     {
                         "id": c["id"],
                         "type": "function",
-                        "function": {"name": c["name"], "arguments": c.get("args", "{}")},
+                        "function": {
+                            "name": c["name"],
+                            "arguments": c.get("args") or c.get("args_preview") or "{}",
+                        },
                     }
                     for c in meta["tool_calls"]
                 ]
@@ -518,6 +545,12 @@ class Agent:
         self._last_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         self._last_reasoning = ""
         self._last_reasoning_details = []
+        # 输出上限按模型窗口的 25% 预留；否则用户把 max_tokens 设成 64K
+        # 时，32K 窗口模型会直接 400。Mock 路径不产生真实请求。
+        llm_cfg = self.settings.get().get("llm", {})
+        max_out = effective_output_tokens(
+            llm_cfg.get("max_tokens"), resolve_model_profile(self.settings.get())
+        )
         # ── Mock 模式（离线自测） ──
         if self.mock:
             # mock 不消耗真实 token，但格式必须与真链路一致：前端与测试都靠它判断
@@ -541,7 +574,7 @@ class Agent:
         # ── LiteLLM 统一网关（可选） ──
         litellm_client = self._get_litellm()
         if litellm_client is not None:
-            async for chunk in litellm_client.chat(messages, tools):
+            async for chunk in litellm_client.chat(messages, tools, max_tokens=max_out):
                 usage = getattr(chunk, "usage", None)
                 if usage:
                     self._last_usage = {
@@ -560,7 +593,7 @@ class Agent:
             return
 
         # ── OpenAI SDK 直连（fast path） ──
-        llm = self.settings.get().get("llm", {})
+        llm = llm_cfg
         client = self._llm()
         kwargs = {
             "model": llm.get("model") or "unknown",
@@ -574,7 +607,7 @@ class Agent:
             kwargs["temperature"] = temp
         mt = llm.get("max_tokens")
         if isinstance(mt, int) and mt > 0:
-            kwargs["max_tokens"] = min(mt, 65536)
+            kwargs["max_tokens"] = max_out
         # 请求端点回报 usage：OpenAI / DeepSeek / 智谱 / Kimi 的 OpenAI 兼容端点都支持
         # （本机对 api.qs.al 的 glm-5.3-flash 实测支持）。不支持的端点会 400，
         # 因此失败时自动去掉该参数重试一次——不能为了统计把主链路搞挂。
@@ -582,7 +615,10 @@ class Agent:
             stream = await client.chat.completions.create(
                 **kwargs, stream_options={"include_usage": True}
             )
-        except Exception as e:  # noqa: BLE001 —— 端点不支持 stream_options 时降级
+        except Exception as e:  # noqa: BLE001 —— 仅对「参数不支持」降级，不重试鉴权/网络错误
+            status = getattr(e, "status_code", None)
+            if status not in (400, 422):
+                raise
             logger.debug("端点不支持 stream_options，降级为不统计 usage: %s", e)
             stream = await client.chat.completions.create(**kwargs)
         async for chunk in stream:
@@ -723,6 +759,8 @@ class Agent:
             repeat_tool_limit=int(limits["repeat_tool_limit"]),
             max_tokens=int(limits["max_turn_tokens"]),
         )
+        # 子代理跑在自己的 while 循环里，需要把父级 guard 暴露给它记 token。
+        self._turn_guard = guard
         max_llm_seconds = float(limits["max_llm_seconds"])
         reasoning_protocol = protocol_for(
             limits["model_profile"], bool(tools), self._reasoning_mode(),
@@ -736,6 +774,15 @@ class Agent:
         for _ in range(max_iters):
             if guard.timed_out():
                 await emit({"type": "error", "message": "本轮对话超过时间上限，已自动停止"})
+                return
+            if guard.token_exceeded():
+                await emit({
+                    "type": "error",
+                    "message": (
+                        f"本轮累计 Token 已达到上限（{guard.tokens_used}/{guard.max_tokens}），"
+                        "已停止后续模型调用"
+                    ),
+                })
                 return
             messages = _trim(messages)
             if budget_tokens > 0 and schema_tokens >= budget_tokens:
@@ -759,11 +806,19 @@ class Agent:
                 })
                 return
             messages = fitted
+            # 单次模型墙钟不能独立于整轮墙钟：剩余 20 秒时不能再等 180 秒。
+            turn_left = guard.remaining_seconds()
+            if turn_left is not None and turn_left <= 0:
+                await emit({"type": "error", "message": "本轮对话超过时间上限，已自动停止"})
+                return
+            llm_limit = max_llm_seconds
+            if turn_left is not None:
+                llm_limit = min(llm_limit or turn_left, turn_left)
             try:
                 # 单次模型流式响应也必须有墙钟：整轮 900 秒 + 半开连接会导致
                 # 一次请求挂到手机没电，且用户看不到任何错误。
                 async with (
-                    asyncio.timeout(max_llm_seconds) if max_llm_seconds > 0 else nullcontext()
+                    asyncio.timeout(llm_limit) if llm_limit > 0 else nullcontext()
                 ):
                     content_acc, tool_calls = await self._stream_round(messages, tools, emit)
             except TimeoutError:
@@ -798,21 +853,27 @@ class Agent:
             # 模型要求调用工具：先落一条带 tool_calls 的 assistant 消息
             # 显式 list[dict]：内层 function 值含嵌套 dict，不标注会被 mypy
             # 收窄成 dict[str, str]，导致 c["function"]["name"] 报「对 str 做下标」
-            calls_list: list[dict] = [
+            calls_list = unique_tool_ids([
                 {
                     "id": tc["id"] or f"call_{i}",
                     "type": "function",
                     "function": {"name": tc["name"], "arguments": tc["args"] or "{}"},
                 }
                 for i, tc in sorted(tool_calls.items())
-            ]
+            ])
             assistant_msg: dict = {"role": "assistant", "content": content_acc or None,
                                    "tool_calls": calls_list}
             attach(assistant_msg, self._last_reasoning,
                    self._last_reasoning_details, reasoning_protocol)
             messages.append(assistant_msg)
-            tool_meta = {"tool_calls": [{"id": c["id"], "name": c["function"]["name"],
-                                         "args": c["function"]["arguments"][:500]} for c in calls_list]}
+            # args 必须存完整：只存 500 字符会让刷新后的历史 tool_calls 参数
+            # 变成截断 JSON，模型上下文与工具结果对不上。预览另存一份给 UI。
+            tool_meta = {"tool_calls": [
+                {"id": c["id"], "name": c["function"]["name"],
+                 "args": c["function"]["arguments"],
+                 "args_preview": c["function"]["arguments"][:500]}
+                for c in calls_list
+            ]}
             tool_meta.update(reasoning_meta(self._last_reasoning, self._last_reasoning_details))
             await self.store.add_message(session_id, "assistant", content_acc, tool_meta)
 
@@ -1114,12 +1175,18 @@ class Agent:
             )
 
     async def _execute_parallel_call(
-        self, parsed, retries: int, sem: asyncio.Semaphore
+        self, parsed, retries: int, sem: asyncio.Semaphore, deadline: float | None = None
     ) -> tuple[dict, float]:
         """并发池里的单次执行：限流 + 计时 + 指标。"""
         async with sem:
             t0 = time.perf_counter()
-            result = await call_tool(parsed.name, parsed.args, retries=retries)
+            _tok_deadline = tool_ctx.current_deadline.set(deadline)
+            try:
+                result = await call_tool(
+                    parsed.name, parsed.args, retries=retries, deadline=deadline
+                )
+            finally:
+                tool_ctx.current_deadline.reset(_tok_deadline)
             duration = time.perf_counter() - t0
             _m.record_tool(
                 parsed.name, duration,
@@ -1146,6 +1213,7 @@ class Agent:
         """
         parsed_list = [parse_tool_call(call) for call in calls]
         sem = asyncio.Semaphore(MAX_PARALLEL_TOOLS)
+        deadline = guard.deadline() if guard is not None else None
         entries: list[dict] = []
         for parsed in parsed_list:
             await emit({
@@ -1160,7 +1228,9 @@ class Agent:
                     "status": "failed", "duration": 0.0, "task": None,
                 })
                 continue
-            task = asyncio.create_task(self._execute_parallel_call(parsed, retries, sem))
+            task = asyncio.create_task(
+                self._execute_parallel_call(parsed, retries, sem, deadline)
+            )
             entries.append({"parsed": parsed, "task": task})
         tasks = [e["task"] for e in entries if e.get("task") is not None]
         if tasks:
@@ -1247,7 +1317,12 @@ class Agent:
             return
 
         _t0 = time.perf_counter()
-        result = await call_tool(name, args, retries=retries)
+        deadline = guard.deadline() if guard is not None else None
+        _tok_deadline = tool_ctx.current_deadline.set(deadline)
+        try:
+            result = await call_tool(name, args, retries=retries, deadline=deadline)
+        finally:
+            tool_ctx.current_deadline.reset(_tok_deadline)
         duration = time.perf_counter() - _t0
         _m.record_tool(name, duration, not (result.get("error") or result.get("error_code")))
         # 危险文件操作的备份凭证：剥离出来登记，不进工具结果

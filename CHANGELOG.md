@@ -9,6 +9,59 @@ Release mechanics are documented in [docs/VERSIONING.md](docs/VERSIONING.md).
 > Entries from 1.2.1 onward are written in English. Entries for 1.2.0 and earlier
 > are preserved verbatim in their original language as a historical record.
 
+## [1.9.17] - 2026-12-05
+
+### Fixed
+
+- **Budget convergence**: explicit `context.budget_tokens` can no longer exceed
+  the model window's 75% share; output `max_tokens` is capped at 25% of the
+  window (hard ceiling 65,536). A 32K model can no longer be configured with a
+  200K input budget plus 64K output and send a guaranteed-400 request.
+- **Deadline propagation**: the turn's absolute monotonic deadline now bounds
+  model calls, serial tools, the read-only parallel pool, retries, and subagent
+  model/tool calls. A tool can no longer consume its full 120s per-attempt
+  timeout after the turn has only 10s left.
+- **Tool identity**: duplicate `tool_call.id` values from a provider are made
+  unique before persistence, approval and tool-result pairing. Approval gates
+  are keyed by `(session_id, tool_call_id)` and no longer collide.
+- **Tool arguments**: assistant `meta.tool_calls[].args` now stores the complete
+  JSON; `args_preview` keeps the 500-char UI preview. Refreshed history no
+  longer reconstructs invalid/truncated `arguments`.
+- **History boundaries**: archive/window slicing no longer separates
+  `assistant(tool_calls)` from its `tool` responses; a page boundary that starts
+  with an orphan `tool` message is dropped instead of sending invalid context.
+- **Lifecycle cleanup**: startup/shutdown moved onto `AsyncExitStack`, so a
+  failure in `store.start`, checkpoint, scheduler, MCP or Telegram still runs
+  reverse-order cleanup. MCP tools are unregistered on shutdown.
+- **Error reporting**: SSE, notifications and persisted failure messages share
+  one redaction helper; failure reason is persisted so refresh still shows why
+  the turn stopped.
+- **Stream fallback**: `stream_options` is only retried on 400/422 (unsupported
+  parameter), not on auth/rate-limit/network errors.
+- **Subagent accounting**: subagent model/tool calls inherit the parent deadline,
+  report usage to the parent turn and `TurnGuard`, and duplicate `tools_used`
+  key was removed.
+
+### Changed
+
+- Queued SSE responses now carry the same `run_id`/`seq` envelope as normal
+  runs; SSE frames include `id:` when `seq` exists.
+- The frontend ignores duplicate events from the same `run_id` with a stale
+  `seq`, and restores tool cards from `args_preview` when present.
+
+### Tests
+
+- `smoke/p51_harness_hardening_test.py`: 17 checks.
+- `smoke/p44_model_catalog_test.py`: 21 checks (explicit budget and output caps).
+- `smoke/p24_run_agent_test.py`: 19 checks (persisted failure reason).
+- Frontend: 86 Vitest cases.
+- Backend gate: 67 / 67, line coverage 44.6%.
+
+### Documentation
+
+- `docs/AUDIT-1.9.17.md`: eight-layer harness audit verdict, fixed gaps and
+  deliberate single-process boundaries.
+
 ## [1.9.16] - 2026-12-05
 
 ### Added

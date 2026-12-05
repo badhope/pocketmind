@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -43,6 +44,11 @@ _REGISTRY: dict[str, Tool] = {}
 
 def register(tool: Tool) -> None:
     _REGISTRY[tool.name] = tool
+
+
+def unregister(name: str) -> None:
+    """移除一个工具（生命周期关闭 MCP 时使用，避免热重载留下旧 handler）。"""
+    _REGISTRY.pop(name, None)
 
 
 def get_tool(name: str) -> Tool | None:
@@ -131,13 +137,18 @@ def schemas(only: set[str] | None = None, exclude: set[str] | None = None) -> li
     return out
 
 
-async def call_tool(name: str, args: dict, retries: int = 0) -> dict:
+async def call_tool(
+    name: str, args: dict, retries: int = 0, deadline: float | None = None
+) -> dict:
     """执行工具，统一捕获异常与超时，永远返回结构化结果。
 
     retries：瞬时失败（超时 / 处理器抛异常）时的最大重试次数，由 settings.agent
     .max_tool_retries 提供。**只对 risk="safe" 的只读工具生效**——write/danger
     可能非幂等（发短信、写文件、跑 shell），重试等于重复副作用。处理器主动 return
     的 {"error": ...}（如「不是文件」「termux-api 未安装」）属业务结果，不重试。
+
+    deadline：本轮 agent 的绝对截止时刻（time.monotonic() 口径）。工具超时不能
+    只看自己的 120 秒——整轮 900 秒 + 连续工具调用同样必须被截断。
     """
     tool = get_tool(name)
     if tool is None:
@@ -165,13 +176,27 @@ async def call_tool(name: str, args: dict, retries: int = 0) -> dict:
         span.set_attribute("tool.risk", tool.risk)
         span.set_attribute("tool.attempts", attempts)
         for _ in range(attempts):
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                last = {"error": f"工具 {name} 执行超时（本轮总时限已到）"}
+                break
+            timeout = float(tool.timeout) if remaining is None else max(0.01, min(float(tool.timeout), remaining))
+            deadline_bounded = remaining is not None and timeout < float(tool.timeout)
             try:
-                result = await asyncio.wait_for(tool.handler(**args), timeout=tool.timeout)
+                result = await asyncio.wait_for(tool.handler(**args), timeout=timeout)
                 if isinstance(result, dict) and result.get("error"):
                     span.set_attribute("tool.error", str(result["error"])[:200])
                 return result
             except TimeoutError:
-                last = {"error": f"工具 {name} 执行超时（>{tool.timeout}s）"}
+                if deadline_bounded:
+                    last = {
+                        "error": (
+                            f"工具 {name} 执行超时（本轮剩余 {max(0.0, remaining or 0):.1f}s，"
+                            f"已到本轮总时限）"
+                        )
+                    }
+                else:
+                    last = {"error": f"工具 {name} 执行超时（>{timeout:.0f}s）"}
             # aqg: top-level boundary —— 失败仅降级本能力
             except Exception as e:  # noqa: BLE001 —— 工具失败必须回传给模型
                 last = {"error": f"{type(e).__name__}: {e}"}

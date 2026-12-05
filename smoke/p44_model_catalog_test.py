@@ -10,6 +10,7 @@ from agentd.agent import Agent, _tool_result_limited  # noqa: E402
 from agentd.config import Settings  # noqa: E402
 from agentd.model_catalog import (  # noqa: E402
     effective_context_budget,
+    effective_output_tokens,
     is_reasoning_model,
     resolve_model_profile,
 )
@@ -53,8 +54,14 @@ def main() -> int:
     check("空 provider 且未知时标记 generic", p5.source == "generic")
 
     check("自动预算 = 128K × 75%", effective_context_budget(0, p) == 96_000)
-    check("显式预算原样生效", effective_context_budget(10_000, p) == 10_000)
+    check("显式小预算原样生效", effective_context_budget(10_000, p) == 10_000)
     check("自动预算硬顶 200K", effective_context_budget(0, profile("google", "gemini-2.5-pro")) == 200_000)
+    check("显式预算超过 32K 窗口时收敛到 75%",
+          effective_context_budget(200_000, p4) == 24_576,
+          str(effective_context_budget(200_000, p4)))
+    check("输出默认 4096 不放大", effective_output_tokens(4_096, p) == 4_096)
+    check("输出按 128K 窗口 25% 收敛上限", effective_output_tokens(65_536, p) == 32_000)
+    check("32K 模型输出不超过 8K", effective_output_tokens(65_536, p4) == 8_192)
 
     check("deepseek-r1 识别为思考模型", is_reasoning_model("deepseek-r1") is True)
     check("claritan-r1-7b 不误报", is_reasoning_model("claritan-r1-7b") is False)

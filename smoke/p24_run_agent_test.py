@@ -164,6 +164,10 @@ async def main() -> int:
           any(e["type"] == "error" and "500" in e.get("message", "") for e in evs5),
           str([e.get("message") for e in evs5 if e["type"] == "error"])[:120])
     check("异常：runs 已清理（会话不会永远排队）", sid5 not in M.runs)
+    msgs5 = await M.store.get_messages(sid5)
+    check("异常：失败原因已落库（刷新后仍可见）",
+          any(m["role"] == "assistant" and "500" in (m.get("content") or "") for m in msgs5),
+          str([m.get("content") for m in msgs5])[:120])
 
     # ---------- 6. 取消后不续跑 ----------
     sid6 = await M.store.create_session()

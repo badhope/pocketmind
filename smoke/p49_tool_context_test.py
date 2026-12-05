@@ -82,7 +82,7 @@ async def main() -> int:
     check("预算不足时不调用模型", llm.calls == 0, str(llm.calls))
 
     # 正常预算下，单条大结果被累计预算截断，且事件/落库口径一致。
-    async def huge_call(name: str, args: dict, retries: int = 0):
+    async def huge_call(name: str, args: dict, retries: int = 0, deadline=None):
         return {"path": args.get("path"), "content": "x" * 20_000}
 
     original = A.call_tool

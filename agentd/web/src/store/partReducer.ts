@@ -124,11 +124,19 @@ export function restore(msgs: StoredMessage[]): Msg[] {
         msg.parts.push({ type: "thinking", text: reasoning });
       }
       if (m.content.trim()) msg.parts.push({ type: "text", text: m.content });
-      const tcs = (m.meta?.tool_calls as Array<{ id: string; name: string; args: string }> | undefined) ?? [];
+      const tcs = (m.meta?.tool_calls as Array<{
+        id: string; name: string; args?: string; args_preview?: string;
+      }> | undefined) ?? [];
       for (const tc of tcs) {
         msg.parts.push({
           type: "tool",
-          tool: { id: tc.id, name: tc.name, input: safeJson(tc.args || "{}"), status: "completed" },
+          tool: {
+            id: tc.id,
+            name: tc.name,
+            // 新会话存全文 + 预览；旧会话只有截断的 args，必须向后兼容。
+            input: safeJson(tc.args_preview ?? tc.args ?? "{}"),
+            status: "completed",
+          },
         });
       }
       out.push(msg);

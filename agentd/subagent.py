@@ -17,7 +17,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
+from contextlib import nullcontext
 
+from .harness import unique_tool_ids
 from .model_catalog import resolve_model_profile
 from .reasoning import attach, protocol_for
 
@@ -50,6 +53,7 @@ async def run_subagent(
     ask_approval=None,
     max_iters: int = MAX_SUB_ITERS,
     allow_danger: bool = False,
+    deadline: float | None = None,
 ) -> dict:
     """在独立上下文里跑一个子任务，返回 {ok, result, steps, tools_used}。
 
@@ -100,24 +104,39 @@ async def run_subagent(
         steps += 1
         content_acc = ""
         tool_calls: dict[int, dict] = {}
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            return {"ok": False, "error": "子代理超过父级本轮截止时间", "steps": steps,
+                    "tools_used": tools_used}
         try:
-            async for content, _reasoning, tc_delta in agent._stream(messages, tools):
-                if content:
-                    content_acc += content
-                if tc_delta:
-                    for tc in tc_delta:
-                        acc = tool_calls.setdefault(tc.index, {"id": "", "name": "", "args": ""})
-                        if tc.id:
-                            acc["id"] = tc.id
-                        if tc.function:
-                            if tc.function.name:
-                                acc["name"] = tc.function.name
-                            if tc.function.arguments:
-                                acc["args"] += tc.function.arguments
+            async with asyncio.timeout(remaining) if remaining is not None else nullcontext():
+                async for content, _reasoning, tc_delta in agent._stream(messages, tools):
+                    if content:
+                        content_acc += content
+                    if tc_delta:
+                        for tc in tc_delta:
+                            acc = tool_calls.setdefault(tc.index, {"id": "", "name": "", "args": ""})
+                            if tc.id:
+                                acc["id"] = tc.id
+                            if tc.function:
+                                if tc.function.name:
+                                    acc["name"] = tc.function.name
+                                if tc.function.arguments:
+                                    acc["args"] += tc.function.arguments
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001 —— 子代理失败不能炸掉主对话
             return {"ok": False, "error": f"子代理模型调用失败：{type(e).__name__}: {e}", "steps": steps}
+        # 子代理用的是新的 messages，但 token 仍算在父级这一轮：
+        # 否则 done.usage 会漏计、max_turn_tokens 也拦不住子代理烧钱。
+        usage = agent._last_usage or {}
+        turn_usage = getattr(agent, "_turn_usage", None)
+        if isinstance(turn_usage, dict):
+            for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                turn_usage[key] = int(turn_usage.get(key, 0) or 0) + int(usage.get(key, 0) or 0)
+        guard = getattr(agent, "_turn_guard", None)
+        if guard is not None:
+            guard.add_usage(usage)
 
         if content_acc.strip():
             final_text = content_acc.strip()
@@ -125,31 +144,33 @@ async def run_subagent(
         if not tool_calls:
             break
 
+        calls_list = unique_tool_ids([
+            {
+                "id": tc["id"] or f"sub_{i}",
+                "type": "function",
+                "function": {"name": tc["name"], "arguments": tc["args"] or "{}"},
+            }
+            for i, tc in sorted(tool_calls.items())
+        ])
         assistant_msg: dict = {
             "role": "assistant",
             "content": content_acc or None,
-            "tool_calls": [
-                {
-                    "id": tc["id"] or f"sub_{i}",
-                    "type": "function",
-                    "function": {"name": tc["name"], "arguments": tc["args"] or "{}"},
-                }
-                for i, tc in sorted(tool_calls.items())
-            ],
+            "tool_calls": calls_list,
         }
         # 子代理同样可能用 DeepSeek V4 + tools：漏掉 reasoning_content 会 400。
         attach(assistant_msg, agent._last_reasoning,
                agent._last_reasoning_details, reasoning_protocol)
         messages.append(assistant_msg)
 
-        for i, tc in sorted(tool_calls.items()):
-            name = tc["name"]
-            tid = tc["id"] or f"sub_{i}"
+        for call in calls_list:
+            name = call["function"]["name"]
+            tid = call["id"]
+            args_text = call["function"]["arguments"]
             if name not in allowed:
                 result = {"error": f"子代理无权调用工具 {name}（可用工具已收窄）"}
             else:
                 try:
-                    args = json.loads(tc["args"] or "{}")
+                    args = json.loads(args_text or "{}")
                 except json.JSONDecodeError:
                     result = {"error": "工具参数不是合法 JSON"}
                 else:
@@ -161,11 +182,12 @@ async def run_subagent(
                     if decision != "allow":
                         result = {"denied": "用户拒绝了该操作（子代理）"}
                     else:
-                        tools_used.append(name)
                         # **不转发**子代理内部的 tool_start/tool_update 给主对话：
                         # 那些是子任务的中间过程，转发会把主对话塞满工具卡（前端也不认
                         # `sub` 标记）。子代理的价值就是"只回结论"，过程留在独立上下文里。
-                        result = await call_tool(name, args)
+                        result = await call_tool(name, args, deadline=deadline)
+                        if not (result.get("error") or result.get("error_code")):
+                            tools_used.append(name)
             messages.append({
                 "role": "tool",
                 "tool_call_id": tid,

@@ -36,6 +36,29 @@ def tool_fingerprint(name: str, args: dict) -> str:
     return hashlib.sha1(raw.encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
+def unique_tool_ids(calls: list[dict]) -> list[dict]:
+    """给一批 tool_calls 分配唯一 id。
+
+    OpenAI/DeepSeek 可能在同一轮返回重复 id；重复 id 会让工具结果无法配对，
+    也会让 ApprovalCenter 的 (session, tool_call_id) 门闩相互覆盖。只改 id，
+    不改 name/arguments，保证历史与执行结果仍一一对应。
+    """
+    used: set[str] = set()
+    out: list[dict] = []
+    for i, raw in enumerate(calls):
+        call = dict(raw)
+        cid = str(call.get("id") or f"call_{i}")
+        if cid in used:
+            base, n = cid, 1
+            while f"{base}_{n}" in used:
+                n += 1
+            cid = f"{base}_{n}"
+        call["id"] = cid
+        used.add(cid)
+        out.append(call)
+    return out
+
+
 def estimate_tools(tools: list[dict] | None) -> int:
     """工具 schema 的 token 估算（与消息共用 CHARS_PER_TOKEN 口径）。
 
@@ -85,6 +108,17 @@ class TurnGuard:
     repeat_count: int = 0
     tool_calls: int = 0
     tokens_used: int = 0
+
+    def deadline(self) -> float | None:
+        """绝对截止时刻（monotonic）；0 表示不限时。"""
+        return self.started_at + self.max_seconds if self.max_seconds > 0 else None
+
+    def remaining_seconds(self, now: float | None = None) -> float | None:
+        """距本轮截止还剩多少秒；None 表示不限时。已超时返回 0。"""
+        deadline = self.deadline()
+        if deadline is None:
+            return None
+        return max(0.0, deadline - (now if now is not None else time.monotonic()))
 
     def timed_out(self, now: float | None = None) -> bool:
         if self.max_seconds <= 0:

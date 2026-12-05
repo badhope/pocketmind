@@ -26,3 +26,6 @@ current_emit: ContextVar[Callable[[dict], Awaitable[None]] | None] = ContextVar(
 current_agent: ContextVar[Any] = ContextVar("current_agent", default=None)
 # 当前审批回调（子代理调用需审批工具时复用，不能因"在子代理里"就免确认）
 current_ask: ContextVar[Callable | None] = ContextVar("current_ask", default=None)
+# 当前 Agent 本轮的时间截止（time.monotonic 口径；None = 不限）。
+# 工具 handler 无法从 JSON 参数拿到它，子代理/OAuth 等长任务需要它来收口。
+current_deadline: ContextVar[float | None] = ContextVar("current_deadline", default=None)

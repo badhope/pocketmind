@@ -69,7 +69,7 @@ async def main() -> int:
     from agentd.tools import get_tool, schemas
 
     # 用测试替身替换真实工具执行：只验证调度/顺序/事件，不碰文件系统。
-    async def fake_call(name: str, args: dict, retries: int = 0):
+    async def fake_call(name: str, args: dict, retries: int = 0, deadline=None):
         await asyncio.sleep(0.2)
         if name == "read_file":
             return {"path": args.get("path"), "content": "ok"}
