@@ -54,6 +54,11 @@ def build_router(deps: ApiDeps) -> APIRouter:
     @router.delete("/sessions/{sid}")
     async def delete_session(sid: str):
         st = deps.need_store()
+        # 先置删除标志再取消：取消会让 run 在收尾时补一条 error 事件，
+        # 如果落库协程晚一步启动，会把已删会话的正文重新写回 run_events。
+        run = deps.runs.get(sid)
+        if run is not None:
+            run["deleted"] = True
         deps.cancel_run(sid)
         ok = await st.delete_session(sid)
         if ok:

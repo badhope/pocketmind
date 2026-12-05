@@ -35,7 +35,7 @@ from .profile_memory import ProfileMemory
 from .run_context import RunContext
 from .skills import SkillRegistry
 
-VERSION = "1.9.17"
+VERSION = "1.9.18"
 APP_NAME = "口袋智灵"
 
 
@@ -112,39 +112,150 @@ TG_CHAT_ID: str = ""
 tg_gateway = None  # TelegramGateway 实例（未启用时为 None）
 
 
-def _new_run(queue: asyncio.Queue, pending: list[str] | None = None, session_id: str = "") -> dict:
+def _new_run(
+    queue: asyncio.Queue | None = None,
+    pending: list[str] | None = None,
+    session_id: str = "",
+) -> dict:
     """统一的 run 记录结构。
 
     所有字段一次给全：此前两处字面量一个有 cancelled 一个没有，
     读的地方靠 .get("cancelled") 默认值兜着——能跑，但"取消语义"依赖默认值
     是很容易被后来者改错的写法（新增入口漏字段 → 取消失效）。
+
+    queue 只是“首个订阅者”（网页 SSE）；定时任务/后台 run 不需要队列，
+    事件仍会追加到 events 并异步落库，后续可以通过 /api/runs/{id}/events 重放。
     """
     ctx = RunContext(session_id=session_id)
+    q = queue
     return {
         "task": None,
-        "queue": queue,
+        "queue": q,
         "pending": pending or [],
         "cancelled": False,
         "run_id": ctx.run_id,
+        "session_id": session_id,
         "context": ctx,
+        "subscribers": [q] if q is not None else [],
+        "events": [],
+        "persisted": 0,
+        "persist_wake": asyncio.Event(),
+        "persist_task": None,
+        "persist_stop": False,
+        "terminal": None,
+        "status": "running",
+        # 会话删除后置位：run 收尾前仍可能收到取消错误事件，但这些事件不能再写库，
+        # 否则 delete_session 刚清掉的正文会被后台协程重新写回来。
+        "deleted": False,
     }
 
 
+def _persist_run_events(run: dict) -> None:
+    """把一个 run 的事件增量写入 SQLite；由 _push_event 懒启动。
+
+    不逐事件 commit：一次唤醒把当前所有未落库事件合成一批。写失败时保留内存
+    事件（当前连接仍可重放），但推进 persisted 水位，避免后台任务永久卡住。
+    """
+    async def worker() -> None:
+        wake = run["persist_wake"]
+        while True:
+            await wake.wait()
+            wake.clear()
+            events = run.get("events", [])
+            start = int(run.get("persisted", 0))
+            batch = events[start:]
+            if batch:
+                if not run.get("deleted"):
+                    st = store
+                    if st is not None:
+                        try:
+                            await st.add_run_events(
+                                str(run.get("run_id") or ""),
+                                str(run.get("session_id") or ""),
+                                batch,
+                            )
+                        # aqg: top-level boundary —— 事件日志是重放加速层，写失败不能
+                        # 让聊天主链路崩溃；内存 events 仍可服务当前连接。
+                        except Exception as e:  # noqa: BLE001
+                            logging.getLogger(__name__).warning("run 事件落库失败: %s", e)
+                # 删除后即使不写库，也要推进水位，否则 flush 会等满 5 秒。
+                run["persisted"] = len(events)
+            if run.get("persist_stop") and run.get("persisted", 0) >= len(events):
+                break
+
+    run["persist_task"] = asyncio.create_task(worker())
+
+
+async def _flush_run_events(run: dict) -> None:
+    """run 收尾前确保已排队事件落库；超时只记日志，不阻塞会话清理。"""
+    task = run.get("persist_task")
+    if task is None:
+        return
+    run["persist_stop"] = True
+    wake = run.get("persist_wake")
+    if wake is not None:
+        wake.set()
+    try:
+        await asyncio.wait_for(task, timeout=5)
+    except Exception as e:  # noqa: BLE001 —— 落库失败不阻塞 run 结束
+        logging.getLogger(__name__).warning("run 事件收尾落库超时/失败: %s", e)
+
+
 def _push_event(run: dict | None, event: dict) -> None:
-    """所有 run 事件的唯一出口：补 run_id/seq 后入队。"""
+    """所有 run 事件的唯一出口：补 run_id/seq、追加内存日志、投递订阅者、懒落库。"""
     if not run:
         return
-    q = run.get("queue")
-    if q is None:
-        return
+    # 兼容测试/旧调用方手动构造的 {queue, ...} 记录（没有 context）。
     ctx = run.get("context")
-    q.put_nowait(ctx.decorate(event) if ctx is not None else event)
+    if ctx is None:
+        q = run.get("queue")
+        if q is not None:
+            q.put_nowait(event)
+        if event.get("type") in ("done", "error"):
+            run["terminal"] = event
+            run["status"] = "done" if event.get("type") == "done" else "error"
+        return
+
+    ev = ctx.decorate(event)
+    run.setdefault("events", []).append(ev)
+    if ev.get("type") in ("done", "error"):
+        run["terminal"] = ev
+        run["status"] = "done" if ev.get("type") == "done" else "error"
+    # 事件先写内存再投递：订阅者稍慢也不会漏掉刚发生的终态。
+    # 只投递给当前订阅者；queue 虽保留在 run 里供旧测试/兼容读取，但
+    # SSE 断开后已从 subscribers 移除，不能在下一帧又把它加回来。
+    for sub in list(run.get("subscribers", [])):
+        sub.put_nowait(ev)
+    wake = run.get("persist_wake")
+    if wake is not None:
+        wake.set()
+        if run.get("persist_task") is None and store is not None:
+            _persist_run_events(run)
+
+
+def _find_run(run_id: str) -> dict | None:
+    """按 run_id 找活动 run；活动 run 可能属于任意会话。"""
+    for run in runs.values():
+        if str(run.get("run_id") or "") == run_id:
+            return run
+    return None
+
+
+def _run_info(run: dict) -> dict:
+    ctx = run.get("context")
+    return {
+        "run_id": str(run.get("run_id") or ""),
+        "session_id": str(run.get("session_id") or (ctx.session_id if ctx else "")),
+        "last_seq": int(ctx.seq if ctx else 0),
+        "status": str(run.get("status") or "running"),
+        "terminal": bool(run.get("terminal")),
+    }
 
 
 def emit_now(session_id: str):
     """取该会话的 SSE 事件队列，返回一个异步 emit 回调；无进行中任务时返回 None。"""
     run = runs.get(session_id)
-    if not run or run.get("queue") is None:
+    if not run:
         return None
 
     async def _emit(ev: dict):
@@ -271,6 +382,15 @@ async def run_agent(session_id: str, message: str) -> None:
             except Exception:  # noqa: BLE001
                 pass
         run = runs.get(session_id)
+        if run:
+            # 所有出口都保证有终态：正常路径 Agent 已发 done；异常/取消路径已发
+            # error；这里只补「没有终态」的兜底，避免重放客户端永远等不到结束帧。
+            if not run.get("terminal"):
+                _push_event(run, {
+                    "type": "done",
+                    "stop_reason": "stopped" if run.get("cancelled") else "closed",
+                })
+            await _flush_run_events(run)
         pending = (run or {}).get("pending", [])
         cancelled = bool(run and run.get("cancelled"))
         runs.pop(session_id, None)
@@ -319,7 +439,7 @@ async def run_agent_for_job(session_id: str, message: str) -> None:
     # 必须用 _new_run()：这里此前是手写字面量且少了 "cancelled" 字段，靠
     # run_agent 里的 .get("cancelled") 默认值兜着——一旦默认值改掉，定时任务
     # 的「停止」就会失效（任务还在跑、取消标志读不到）。
-    runs.setdefault(session_id, _new_run(asyncio.Queue(), session_id=session_id))
+    runs.setdefault(session_id, _new_run(None, session_id=session_id))
     await run_agent(session_id, message)
 
 
@@ -451,6 +571,7 @@ def create_app() -> FastAPI:
         cancel_run=cancel_run,
         run_agent=run_agent,
         new_run=_new_run,
+        push_event=_push_event,
         checkpoint=_checkpoint_session,
         get_recipes=lambda: lifecycle.RECIPES,
         version=VERSION,

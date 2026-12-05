@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Callable, Coroutine
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
@@ -35,7 +34,8 @@ class ApiDeps:
     is_mock: Callable[[], bool]
     cancel_run: Callable[[str], bool]
     run_agent: Callable[[str, str], Coroutine[Any, Any, None]]
-    new_run: Callable[[asyncio.Queue], dict]
+    new_run: Callable[..., dict]
+    push_event: Callable[[dict | None, dict], None]
     checkpoint: Callable[[], AbstractAsyncContextManager[Any]]
     get_recipes: Callable[[], list[dict]]
     version: str

@@ -195,6 +195,7 @@ if [ "$RUN_BACKEND" = 1 ]; then
   step "p49 工具上下文预算（schema 先占 / 累计裁剪）" run_py smoke/p49_tool_context_test.py
   step "p50 思考上下文（捕获 / 落库 / 历史恢复 / 厂商协议回传）" run_py smoke/p50_reasoning_context_test.py
   step "p51 八层审计修复（预算收敛 / deadline / tool id / 参数落库 / 生命周期）" run_py smoke/p51_harness_hardening_test.py
+  step "p52 Run 事件层（落库 / seq 重放 / 断连不取消 / 状态 / 清理）" run_py smoke/p52_run_events_test.py
   step "版本一致性（main.py / package.json / gradle.properties）" run_py tests/check_version.py
   if [ "$WITH_DEP_AUDIT" = 1 ]; then
     step "p22 依赖漏洞扫描（OSV.dev，需外网）" run_py smoke/p22_dep_audit_test.py

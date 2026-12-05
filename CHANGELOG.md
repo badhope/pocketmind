@@ -9,6 +9,38 @@ Release mechanics are documented in [docs/VERSIONING.md](docs/VERSIONING.md).
 > Entries from 1.2.1 onward are written in English. Entries for 1.2.0 and earlier
 > are preserved verbatim in their original language as a historical record.
 
+## [1.9.18] - 2026-12-05
+
+### Added
+
+- **Durable run event log**: SQLite `run_events(run_id, session_id, seq, event,
+  created_at)` stores SSE events in batches, pruned after 7 days and cascaded on
+  session delete. Active runs keep an in-memory log for zero-latency replay.
+- **Cross-connection replay**: `GET /api/runs/{run_id}/events?after=N` (or
+  `Last-Event-ID`) replays past events and then follows live ones; terminal
+  cursors receive a synthetic `done` frame. `GET /api/runs/{run_id}` exposes
+  `running/done/error/interrupted`; `GET /api/runs/active?session_id=` finds a
+  run after a page refresh.
+- **Frontend resume**: POST SSE failures no longer resend the user message. The
+  client reconnects by `run_id + last_seq`, deduplicates replayed frames, and
+  re-attaches to an active run after `loadSession`.
+
+### Changed
+
+- SSE disconnect now only removes the subscriber; it no longer cancels the run.
+  Explicit `/api/stop` and session deletion remain the only cancellation paths.
+- Every run has a terminal event (`done` or `error`) even on exception/close,
+  and event writes are flushed before the session's `runs` entry is removed.
+
+### Tests
+
+- `smoke/p52_run_events_test.py` (24 checks): seq replay, status, prune,
+  session-delete cascade (including a deleted run's final event not being
+  persisted), active-run delivery, disconnect-continues-run, TestClient
+  status/events/X-Run-Id/404.
+- Frontend `runReconnect.test.ts`: POST disconnect resumes from last seq;
+  refresh re-attaches to an active run.
+
 ## [1.9.17] - 2026-12-05
 
 ### Fixed

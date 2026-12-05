@@ -200,6 +200,22 @@ export interface TokenUsage {
   estimated?: boolean;
 }
 
+/** 一次 run 的轻量状态（不返回正文）。 */
+export interface RunInfo {
+  run_id: string;
+  session_id: string;
+  last_seq: number;
+  status: "running" | "done" | "error" | "interrupted" | "replayed" | string;
+  terminal: boolean;
+}
+
+/** 当前会话进行中的 run；刷新/重连时用来恢复事件流。 */
+export const getActiveRun = (sessionId: string) =>
+  api.get<RunInfo>(`/api/runs/active?session_id=${encodeURIComponent(sessionId)}`);
+/** 按 run_id 查状态（活动 run 或已结束 run）。 */
+export const getRun = (runId: string) =>
+  api.get<RunInfo>(`/api/runs/${encodeURIComponent(runId)}`);
+
 export type ChatEvent = { run_id?: string; seq?: number } & (
   | { type: "session"; session_id: string }
   | { type: "text"; text: string }
@@ -720,7 +736,8 @@ export const api = {
     sessionId: string,
     message: string,
     onEvent: (ev: ChatEvent) => void,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    onRunId?: (runId: string) => void
   ): Promise<void> {
     // 注意：聊天是一次性 POST，网络错误时不能自动重连（否则会重复发送用户消息）。
     // 因此 onerror 一律抛错终止重连；正常流结束由 onclose 收尾。
@@ -740,6 +757,9 @@ export const api = {
           }
           throw new Error(msg);
         }
+        // 后端在响应头就给出 run_id：即使第一帧还没到就断线，前端也能续传。
+        const rid = res.headers.get("x-run-id");
+        if (rid) onRunId?.(rid);
       },
       onmessage(ev) {
         // ev.data 即 SSE data: 后的原文，逐帧 JSON 解析后分发
@@ -757,5 +777,44 @@ export const api = {
         // 服务端正常关闭流：无需额外动作，外层 finally 兜底标记消息完成
       },
     });
+  },
+
+  /** GET 重放/续传一次 run 的事件；after 是客户端最后消费的 seq。 */
+  async sseRun(
+    runId: string,
+    after: number,
+    onEvent: (ev: ChatEvent) => void,
+    signal?: AbortSignal
+  ): Promise<void> {
+    await fetchEventSource(
+      `/api/runs/${encodeURIComponent(runId)}/events?after=${Math.max(0, after)}`,
+      {
+        method: "GET",
+        headers: headers({ "Last-Event-ID": String(Math.max(0, after)) }),
+        signal,
+        async onopen(res) {
+          if (!res.ok) {
+            let msg = `HTTP ${res.status}`;
+            try {
+              const j = await res.json();
+              msg = j?.detail || j?.error || msg;
+            } catch {
+              /* keep */
+            }
+            throw new Error(msg);
+          }
+        },
+        onmessage(ev) {
+          try {
+            onEvent(JSON.parse(ev.data) as ChatEvent);
+          } catch {
+            /* 忽略坏帧 */
+          }
+        },
+        onerror(err) {
+          throw err instanceof Error ? err : new Error("SSE 连接异常");
+        },
+      }
+    );
   },
 };

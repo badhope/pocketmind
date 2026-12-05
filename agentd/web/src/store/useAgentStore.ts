@@ -20,6 +20,7 @@ import {
   undoToolCall,
   type ApiError,
   type ApprovalDecision,
+  type ChatEvent,
   type PendingApproval,
   type Session,
   type StoredMessage,
@@ -41,6 +42,9 @@ export type ConnectionStatus = "connected" | "disconnected" | "reconnecting";
 /* ---------- 非响应式运行时句柄（不触发渲染） ---------- */
 
 let abortController: AbortController | null = null;
+// 刷新页面/切回会话时，重挂一个仍在后端执行的 run；与用户主动发送互斥。
+let resuming = false;
+let resumeController: AbortController | null = null;
 // 前端消息队列：同一会话连续发送时排队执行（服务端亦有队列作为 API 层保险）
 let sendQueue: Array<{ text: string; aid: string }> = [];
 let running = false;
@@ -56,6 +60,55 @@ let backoffSeconds = 1;
 const MAX_BACKOFF = 30;
 // 正常状态每 5 秒探活一次：1 秒轮询既费电又曾把服务端限流打满（应用自己判自己掉线）
 const BASE_BACKOFF = 5;
+
+/** run 已结束（含进程重启后的 interrupted）时，重放客户端不应再等下一帧。 */
+function runFinished(info: { terminal?: boolean; status?: string } | null): boolean {
+  if (!info) return false;
+  return Boolean(info.terminal) || ["done", "error", "interrupted", "replayed"].includes(info.status || "");
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * 断线续传：POST /api/chat 的 SSE 断开后，不再重发用户消息，而是按 run_id +
+ * 最后消费的 seq 走 GET /api/runs/{id}/events。活动 run 会一直跟到终态；
+ * 网络抖动最多重试 6 次，避免手机长期离线时界面永久转圈。
+ */
+async function followRunEvents(
+  runId: string,
+  after: number,
+  onEvent: (ev: ChatEvent) => void,
+  isTerminal: () => boolean,
+  signal: AbortSignal
+): Promise<void> {
+  let attempt = 0;
+  while (true) {
+    try {
+      await api.sseRun(runId, after, onEvent, signal);
+    } catch (e) {
+      if ((e as Error).name === "AbortError") throw e;
+      attempt += 1;
+      if (attempt > 6) throw e;
+      const info = await api.get<{ terminal?: boolean; status?: string }>(
+        `/api/runs/${encodeURIComponent(runId)}`
+      ).catch(() => null);
+      if (runFinished(info)) return;
+      await sleep(Math.min(800 * 2 ** (attempt - 1), 8000));
+      continue;
+    }
+    if (isTerminal()) return;
+    const info = await api.get<{ terminal?: boolean; status?: string }>(
+      `/api/runs/${encodeURIComponent(runId)}`
+    ).catch(() => null);
+    if (runFinished(info)) return;
+    // 流正常关闭但没有终态：服务端可能刚好在 flush/收尾，短暂退避后再订阅。
+    attempt += 1;
+    if (attempt > 6) return;
+    await sleep(Math.min(800 * 2 ** (attempt - 1), 8000));
+  }
+}
 
 // 厂商 id → 显示标签（与后端 config.PRESETS 对齐）
 function providerName(id: string): string {
@@ -190,50 +243,145 @@ const _storeCreator: StateCreator<AgentStore, [], []> = (set, get) => {
       ? "[联网搜索已开启：遇到需要实时信息或你不确定的事实，请先调用 web_search 查证；" +
         "引用结果时给出链接。若搜索失败，如实说明失败原因，不要编造。]\n\n" + text
       : text;
+    let runId = "";
+    let lastSeq = 0;
+    let terminal = false;
+    // SSE 断线/重连或后端重复投递时，同 run 的旧 seq 不能再次折叠进 UI。
+    const ingest = (ev: ChatEvent) => {
+      if (typeof ev.run_id === "string" && ev.run_id) {
+        if (runId && runId !== ev.run_id) {
+          lastSeq = 0;
+          terminal = false;
+        }
+        runId = ev.run_id;
+      }
+      if (typeof ev.seq === "number") {
+        if (ev.seq <= lastSeq) return;
+        lastSeq = ev.seq;
+      }
+      if (ev.type === "done" || ev.type === "error") terminal = true;
+      // 后端可能在首帧才返回真实 session_id（新建会话时），同步更新
+      if (ev.type === "session" && ev.session_id !== get().sessionId) {
+        set({ sessionId: ev.session_id });
+      }
+      // 开始产出时清除「排队中」标记（plan 事件也算正式开始产出）
+      if (ev.type === "text" || ev.type === "tool_start" || ev.type === "thinking" || ev.type === "plan") {
+        set((s) => ({ messages: s.messages.map((m) => (m.id === aid ? { ...m, queued: false } : m)) }));
+      }
+      // 任务清单：整表覆盖（后端已落库，前端只是渲染面）
+      if (ev.type === "todo") {
+        set({ todos: ev.todos });
+      }
+      set((s) => ({ messages: s.messages.map((m) => (m.id === aid ? applyEvent(m, ev) : m)) }));
+    };
     try {
-      // SSE 断线/重连或后端重复投递时，同 run 的旧 seq 不能再次折叠进 UI。
-      let lastRunId = "";
-      let lastSeq = 0;
-      await api.sseChat(sessionId, outgoing, (ev) => {
-        if (typeof ev.run_id === "string" && typeof ev.seq === "number") {
-          if (ev.run_id === lastRunId && ev.seq <= lastSeq) return;
-          if (ev.run_id !== lastRunId) {
-            lastRunId = ev.run_id;
-            lastSeq = 0;
-          }
-          lastSeq = Math.max(lastSeq, ev.seq);
+      await api.sseChat(
+        sessionId,
+        outgoing,
+        ingest,
+        ac.signal,
+        (rid) => {
+          runId = rid;
         }
-        // 后端可能在首帧才返回真实 session_id（新建会话时），同步更新
-        if (ev.type === "session" && ev.session_id !== get().sessionId) {
-          set({ sessionId: ev.session_id });
+      );
+      if (!terminal) {
+        // 正常流关闭但没有 done：服务端可能还在收尾，或第一帧前就断了。
+        if (!runId) {
+          const active = await api.get<{ run_id: string }>(
+            `/api/runs/active?session_id=${encodeURIComponent(sessionId)}`
+          ).catch(() => null);
+          if (active) runId = active.run_id;
         }
-        // 开始产出时清除「排队中」标记（plan 事件也算正式开始产出）
-        if (ev.type === "text" || ev.type === "tool_start" || ev.type === "thinking" || ev.type === "plan") {
-          set((s) => ({ messages: s.messages.map((m) => (m.id === aid ? { ...m, queued: false } : m)) }));
-        }
-        // 任务清单：整表覆盖（后端已落库，前端只是渲染面）
-        if (ev.type === "todo") {
-          set({ todos: ev.todos });
-        }
-        set((s) => ({ messages: s.messages.map((m) => (m.id === aid ? applyEvent(m, ev) : m)) }));
-      }, ac.signal);
+        if (runId) await followRunEvents(runId, lastSeq, ingest, () => terminal, ac.signal);
+      }
     } catch (e) {
       const err = e as Error;
       if (err.name === "AbortError") {
         set((s) => ({ messages: s.messages.map((m) => (m.id === aid ? { ...m, done: true } : m)) }));
       } else {
-        set({ error: err.message || "请求失败" });
-        set((s) => ({
-          messages: s.messages.map((m) =>
-            m.id === aid ? { ...m, done: true, error: err.message || "请求失败" } : m
-          ),
-        }));
+        // POST 的响应丢了不代表 run 没建：先找当前会话的活动 run，再续传。
+        try {
+          if (!terminal) {
+            if (!runId) {
+              const active = await api.get<{ run_id: string }>(
+            `/api/runs/active?session_id=${encodeURIComponent(sessionId)}`
+          ).catch(() => null);
+              if (active) {
+                runId = active.run_id;
+                lastSeq = 0;
+              }
+            }
+            if (runId) await followRunEvents(runId, lastSeq, ingest, () => terminal, ac.signal);
+            else throw e;
+          }
+        } catch {
+          set({ error: err.message || "请求失败" });
+          set((s) => ({
+            messages: s.messages.map((m) =>
+              m.id === aid ? { ...m, done: true, error: err.message || "请求失败" } : m
+            ),
+          }));
+        }
       }
     } finally {
       // 兜底：SSE 正常结束但未收到 done 事件时（连接中途断开/后端重启），
       // 标记消息完成，避免永久停在"正在思考…"
       set((s) => ({ messages: s.messages.map((m) => (m.id === aid && !m.done ? { ...m, done: true } : m)) }));
       abortController = null;
+    }
+  };
+
+  /** 刷新/切回会话时，若后端仍有活动 run，重放 0..N 并实时跟到终态。 */
+  const resumeRun = async (sid: string) => {
+    if (running || resuming || !sid) return;
+    const active = await api.get<{ run_id: string; session_id: string; terminal?: boolean; status?: string }>(
+      `/api/runs/active?session_id=${encodeURIComponent(sid)}`
+    ).catch(() => null);
+    if (!active || active.session_id !== sid || runFinished(active)) return;
+    if (get().sessionId !== sid) return;
+    resuming = true;
+    set({ busy: true, error: "" });
+    const ac = new AbortController();
+    abortController = ac;
+    resumeController = ac;
+    const aid = uid("a");
+    msgGen += 1;
+    set((s) => ({
+      messages: [
+        ...s.messages,
+        { id: aid, role: "assistant", parts: [], done: false, createdAt: Date.now() / 1000 },
+      ],
+    }));
+    let lastSeq = 0;
+    let terminal = false;
+    const ingest = (ev: ChatEvent) => {
+      if (get().sessionId !== sid) return;
+      if (typeof ev.seq === "number") {
+        if (ev.seq <= lastSeq) return;
+        lastSeq = ev.seq;
+      }
+      if (ev.type === "done" || ev.type === "error") terminal = true;
+      if (ev.type === "text" || ev.type === "tool_start" || ev.type === "thinking" || ev.type === "plan") {
+        set((s) => ({ messages: s.messages.map((m) => (m.id === aid ? { ...m, queued: false } : m)) }));
+      }
+      if (ev.type === "todo") set({ todos: ev.todos });
+      set((s) => ({ messages: s.messages.map((m) => (m.id === aid ? applyEvent(m, ev) : m)) }));
+    };
+    try {
+      await followRunEvents(active.run_id, 0, ingest, () => terminal, ac.signal);
+    } catch (e) {
+      if ((e as Error).name !== "AbortError" && get().sessionId === sid) {
+        set({ error: (e as Error).message || "后台任务连接已断开，刷新可查看结果" });
+      }
+    } finally {
+      resuming = false;
+      resumeController = null;
+      set((s) => ({
+        busy: running,
+        messages: s.messages.map((m) => (m.id === aid && !m.done ? { ...m, done: true } : m)),
+      }));
+      void get().refreshSessions();
+      if (sendQueue.length > 0) void driveQueue();
     }
   };
 
@@ -246,7 +394,7 @@ const _storeCreator: StateCreator<AgentStore, [], []> = (set, get) => {
    * 现在统一入口 + 收尾接力，任何时刻入队的消息最终都会被处理。
    */
   const driveQueue = async () => {
-    if (running) return;
+    if (running || resuming) return;
     running = true;
     set({ busy: true, error: "" });
     try {
@@ -427,6 +575,8 @@ const _storeCreator: StateCreator<AgentStore, [], []> = (set, get) => {
     },
 
     async loadSession(sid: string) {
+      // 切到别的会话时，停止本地的旧重挂流；不取消后端 run（用户可能只是去看看别的会话）。
+      if (resuming && get().sessionId !== sid) resumeController?.abort();
       // 请求发出前先记代数：等待期间只要 send 插入过新消息（msgGen 自增），
       // 这次响应就是过期的，不能再清空或回填——否则会把刚插入的
       // 「用户消息 + 助手占位」整体抹掉，界面退回空态、只剩一条停在
@@ -455,6 +605,8 @@ const _storeCreator: StateCreator<AgentStore, [], []> = (set, get) => {
       } catch {
         /* 旧后端没有该端点时静默忽略 */
       }
+      // 页面刷新/从别的会话切回来：把后端仍在执行的 run 重新挂上。
+      void resumeRun(sid);
     },
 
     async clearTodos() {
@@ -478,7 +630,7 @@ const _storeCreator: StateCreator<AgentStore, [], []> = (set, get) => {
       if (!t || !get().sessionId) return;
       const aid = uid("a");
       // 队列里已有在等/正在执行的请求时，新消息立即显示并排队
-      const queued = running || sendQueue.length > 0;
+      const queued = running || resuming || sendQueue.length > 0;
       msgGen += 1;
       set((s) => ({
         messages: [
