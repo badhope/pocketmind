@@ -9,6 +9,35 @@ Release mechanics are documented in [docs/VERSIONING.md](docs/VERSIONING.md).
 > Entries from 1.2.1 onward are written in English. Entries for 1.2.0 and earlier
 > are preserved verbatim in their original language as a historical record.
 
+## [1.9.20] - 2026-12-05
+
+### Added
+
+- **Native durable run events**: Android's Kotlin engine now owns the run
+  lifecycle (`AgentRun` + `RunManager`), decorates every event with `run_id` /
+  monotonic `seq`, persists it to SQLite `run_events`, and keeps active runs in
+  memory for zero-latency subscription. `POST /api/chat` returns `X-Run-Id`;
+  `GET /api/runs/active?session_id=`, `GET /api/runs/{id}` and
+  `GET /api/runs/{id}/events?after=N` (or `Last-Event-ID`) now work entirely on
+  the phone without Python.
+- **Disconnect does not cancel a run**: SSE connections are subscribers. Closing
+  the phone screen, switching networks or reloading the WebView only unsubscribes
+  that connection; the Kotlin run continues, flushes its terminal event and can
+  be replayed. Heartbeat comment frames keep long approval waits alive.
+- **Scheduled jobs in the same event contract**: `NativeScheduler` and
+  `JobAlarmReceiver` route headless runs through `RunManager`, so timer-triggered
+  work also gets a run id, event log and replayable terminal state.
+- **Store v4 migration**: `run_events` is created on v1→v4 upgrade, cascaded on
+  session delete, and pruned after 7 days.
+
+### Tests
+
+- Kotlin contract tests: `X-Run-Id`, monotonic `seq`, SQLite replay, synthetic
+  terminal frames, active-run lookup, SSE disconnect survival, session-delete
+  cascade, and v1→v4 migration.
+- Debug/release suite and backend/frontend gates are recorded in
+  `docs/AUDIT-1.9.20.md`.
+
 ## [1.9.19] - 2026-12-05
 
 ### Added

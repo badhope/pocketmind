@@ -51,6 +51,8 @@ class EngineContractTest {
         val turns = ArrayDeque<FakeTurn>()
         /** 最近一次 streamChat 收到的完整 messages，用于断言上下文注入。 */
         var lastMessages: List<JSONObject> = emptyList()
+        /** 模拟慢模型；用于验证 SSE 断开后 run 仍在后台跑完。 */
+        var delayMs: Long = 0
 
         override fun streamChat(
             messages: JSONArray,
@@ -60,6 +62,7 @@ class EngineContractTest {
             abortSignal: () -> Boolean,
         ): List<Triple<String, String, String>> {
             lastMessages = (0 until messages.length()).mapNotNull { messages.optJSONObject(it) }
+            if (delayMs > 0) Thread.sleep(delayMs)
             val turn = turns.removeFirstOrNull() ?: FakeTurn("(脚本耗尽)")
             turn.text?.let { callbacks.onText(it) }
             callbacks.onDone(LlmClient.Usage(10, 5, false), turn.calls)
@@ -99,7 +102,7 @@ class EngineContractTest {
     private fun get(path: String): Response = request("GET", path, null)
     private fun send(method: String, path: String, body: String?): Response = request(method, path, body)
 
-    class Response(val code: Int, val body: String)
+    class Response(val code: Int, val body: String, val headers: Map<String, String> = emptyMap())
 
     private fun request(method: String, path: String, body: String?): Response {
         val conn = URL("http://127.0.0.1:${engine.port}$path").openConnection() as HttpURLConnection
@@ -113,13 +116,16 @@ class EngineContractTest {
             conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
         }
         val code = conn.responseCode
-        conn.headerFields.entries
-            .firstOrNull { it.key.equals("set-cookie", true) }
-            ?.value?.firstOrNull()?.let { cookie = it.substringBefore(';') }
+        val headers = conn.headerFields.entries
+            .filter { it.key != null }
+            .associate { it.key.lowercase() to it.value.joinToString(",") }
+        headers["set-cookie"]?.let { raw ->
+            cookie = raw.split(",").firstOrNull()?.substringBefore(';') ?: cookie
+        }
         val stream = if (code >= 400) conn.errorStream else conn.inputStream
         val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
         conn.disconnect()
-        return Response(code, text)
+        return Response(code, text, headers)
     }
 
     private fun bootstrap() {
@@ -143,6 +149,12 @@ class EngineContractTest {
 
     private fun newSession(): String =
         JSONObject(send("POST", "/api/sessions", "{}").body).getString("session_id")
+
+    private fun sseEvents(body: String): List<JSONObject> =
+        body.lineSequence()
+            .filter { it.startsWith("data: ") }
+            .mapNotNull { runCatching { JSONObject(it.removePrefix("data: ")) }.getOrNull() }
+            .toList()
 
     // ---------- 测试 ----------
 
@@ -886,6 +898,160 @@ class EngineContractTest {
         assertFalse("审计不应包含工具参数内容：$rec",
             rec.toString().contains("敏感内容SECRET"))
         assertFalse("审计不应包含 API Key：$rec", rec.toString().contains("sk-test"))
+    }
+
+    @Test
+    fun `run 事件带 run_id 与单调 seq 并可从 SQLite 重放`() {
+        bootstrap()
+        fakeLlm.turns.addLast(FakeTurn(text = "事件层"))
+        val sid = newSession()
+
+        val resp = send("POST", "/api/chat",
+            JSONObject().put("session_id", sid).put("message", "测试事件").toString())
+        assertEquals(200, resp.code)
+        val rid = resp.headers["x-run-id"]
+        assertTrue("POST /api/chat 必须返回 X-Run-Id，实际头：${resp.headers}", !rid.isNullOrBlank())
+
+        val events = sseEvents(resp.body)
+        assertTrue("至少应有 session/text/done：${resp.body.take(200)}", events.size >= 3)
+        assertEquals(rid, events.first().optString("run_id"))
+        assertEquals("seq 从 1 开始", 1, events.first().optInt("seq"))
+        for (i in events.indices) {
+            assertEquals("每条事件都属于同一个 run", rid, events[i].optString("run_id"))
+            assertEquals("seq 必须单调连续", i + 1, events[i].optInt("seq"))
+        }
+        assertEquals("done", events.last().optString("type"))
+
+        // 已结束 run 从数据库重放：事件数量/身份必须一致。
+        val replay = get("/api/runs/$rid/events?after=0")
+        assertEquals(200, replay.code)
+        val replayed = sseEvents(replay.body)
+        assertEquals(events.size, replayed.size)
+        assertEquals(rid, replayed.first().optString("run_id"))
+        assertEquals("事件层", replayed[1].optString("text"))
+        assertEquals("done", replayed.last().optString("type"))
+
+        val status = JSONObject(get("/api/runs/$rid").body)
+        assertEquals(rid, status.getString("run_id"))
+        assertEquals("done", status.getString("status"))
+        assertEquals(events.last().optInt("seq"), status.getInt("last_seq"))
+        assertTrue(status.getBoolean("terminal"))
+
+        // 游标越过终态时补 done，不能空挂。
+        val tail = sseEvents(get("/api/runs/$rid/events?after=${events.last().optInt("seq")}").body)
+        assertEquals(1, tail.size)
+        assertEquals("done", tail[0].optString("type"))
+        assertTrue(tail[0].optInt("seq") > events.last().optInt("seq"))
+    }
+
+    @Test
+    fun `SSE 断开不取消 run 且之后可按 run_id 重放`() {
+        bootstrap()
+        fakeLlm.delayMs = 700
+        fakeLlm.turns.addLast(FakeTurn(text = "断线后仍在跑"))
+        val sid = newSession()
+
+        val conn = URL("http://127.0.0.1:${engine.port}/api/chat").openConnection() as HttpURLConnection
+        conn.requestMethod = "POST"
+        conn.connectTimeout = 5000
+        conn.readTimeout = 20000
+        conn.setRequestProperty("Cookie", cookie)
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.doOutput = true
+        conn.outputStream.use {
+            it.write(JSONObject().put("session_id", sid).put("message", "断线测试")
+                .toString().toByteArray(Charsets.UTF_8))
+        }
+        assertEquals(200, conn.responseCode)
+        val rid = conn.getHeaderField("X-Run-Id")
+        assertTrue("SSE 头必须带 run_id", !rid.isNullOrBlank())
+        // 读到第一帧（session）后立即断开，模拟手机锁屏/网络切换。
+        // SSE 帧可能先有 `id: N` 行，跳过它直到 data 行。
+        val reader = conn.inputStream.bufferedReader()
+        var first = reader.readLine()
+        while (first != null && !first.startsWith("data: ")) first = reader.readLine()
+        assertTrue("应读到第一个 data 帧", first != null && first.startsWith("data: "))
+        reader.close()
+        conn.disconnect()
+
+        var status: JSONObject? = null
+        for (i in 0 until 30) {
+            Thread.sleep(200)
+            val r = get("/api/runs/$rid")
+            if (r.code == 200) {
+                status = JSONObject(r.body)
+                if (status!!.optString("status") == "done") break
+            }
+        }
+        assertEquals("断线后 run 仍应跑完并落库：$status", "done", status?.optString("status"))
+
+        val replay = sseEvents(get("/api/runs/$rid/events?after=0").body)
+        assertTrue("重放应包含断线后的正文", replay.any { it.optString("text") == "断线后仍在跑" })
+        assertEquals("done", replay.last().optString("type"))
+        val msgs = JSONArray(get("/api/sessions/$sid/messages").body)
+        assertEquals("断线不应丢消息", 2, msgs.length())
+    }
+
+    @Test
+    fun `活动 run 端点返回当前 run 并在结束后转为 404`() {
+        bootstrap()
+        fakeLlm.delayMs = 900
+        fakeLlm.turns.addLast(FakeTurn(text = "慢回复"))
+        val sid = newSession()
+
+        val chatThread = Thread {
+            send("POST", "/api/chat",
+                JSONObject().put("session_id", sid).put("message", "慢测试").toString())
+        }
+        chatThread.start()
+
+        var active: JSONObject? = null
+        for (i in 0 until 20) {
+            Thread.sleep(100)
+            val r = get("/api/runs/active?session_id=$sid")
+            if (r.code == 200) {
+                active = JSONObject(r.body)
+                break
+            }
+        }
+        assertTrue("活动 run 应可查询：$active", active != null)
+        assertEquals(sid, active!!.getString("session_id"))
+        assertEquals("running", active!!.getString("status"))
+        assertFalse(active!!.getBoolean("terminal"))
+        assertTrue(active!!.getInt("last_seq") >= 1)
+
+        chatThread.join(30000)
+        assertFalse(chatThread.isAlive)
+        // run 收尾与 SSE 关闭存在极短竞态：active 可能短暂返回 terminal=true 的
+        // 同一 run，随后被 RunManager 移除；前端 runFinished 会直接结束重挂。
+        var lastCode = 0
+        var terminal = false
+        for (i in 0 until 20) {
+            val r = get("/api/runs/active?session_id=$sid")
+            lastCode = r.code
+            if (r.code == 404) break
+            val info = runCatching { JSONObject(r.body) }.getOrNull()
+            terminal = info?.optBoolean("terminal") == true || info?.optString("status") == "done"
+            if (terminal) break
+            Thread.sleep(100)
+        }
+        assertTrue("结束后 active 应为 404 或 terminal 快照（code=$lastCode, terminal=$terminal）",
+            lastCode == 404 || terminal)
+    }
+
+    @Test
+    fun `删除会话会级联删除 run 事件`() {
+        bootstrap()
+        fakeLlm.turns.addLast(FakeTurn(text = "待删除"))
+        val sid = newSession()
+        val resp = send("POST", "/api/chat",
+            JSONObject().put("session_id", sid).put("message", "删除测试").toString())
+        val rid = resp.headers["x-run-id"]!!
+        assertTrue(store.getRunEvents(rid, 0).length() > 0)
+
+        assertEquals(200, send("DELETE", "/api/sessions/$sid", null).code)
+        assertEquals("run 事件必须随会话删除", 0, store.getRunEvents(rid, 0).length())
+        assertEquals(404, get("/api/runs/$rid/events?after=0").code)
     }
 
     @Test

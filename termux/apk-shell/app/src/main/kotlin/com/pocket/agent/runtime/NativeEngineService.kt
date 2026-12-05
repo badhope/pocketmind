@@ -109,6 +109,7 @@ class NativeEngineService : Service() {
     override fun onDestroy() {
         ToolRegistry.removeDynamicGroup("agent")
         TtsPool.shutdown()
+        router?.close()
         engine?.stop()
         engine = null
         router = null

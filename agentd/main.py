@@ -35,7 +35,7 @@ from .profile_memory import ProfileMemory
 from .run_context import RunContext
 from .skills import SkillRegistry
 
-VERSION = "1.9.19"
+VERSION = "1.9.20"
 APP_NAME = "口袋智灵"
 
 

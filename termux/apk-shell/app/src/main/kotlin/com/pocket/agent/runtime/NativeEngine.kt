@@ -68,14 +68,15 @@ class Exchange(
      * SSE 流式响应：不写 Content-Length，靠 Connection: close 定界；
      * 返回的 writer 带 flush，供逐事件推送。调用后 handler 不得再写其他响应。
      */
-    fun startSse(): SseWriter {
+    fun startSse(extraHeaders: Map<String, String> = emptyMap()): SseWriter {
         deadline?.cancel()
         val b = StringBuilder()
         b.append("HTTP/1.1 200 OK\r\n")
             .append("Content-Type: text/event-stream; charset=utf-8\r\n")
             .append("Cache-Control: no-store\r\n")
             .append("X-Accel-Buffering: no\r\n")
-            .append("Connection: close\r\n\r\n")
+        for ((k, v) in extraHeaders) b.append(k).append(": ").append(v).append("\r\n")
+        b.append("Connection: close\r\n\r\n")
         out.write(b.toString().toByteArray(StandardCharsets.US_ASCII))
         out.flush()
         return SseWriter(out)
@@ -98,16 +99,39 @@ class Exchange(
     }
 }
 
+/** 事件出口：Agent 循环只往这里发事件，不直接持有某条 HTTP 连接。 */
+fun interface EventSink {
+    fun send(payload: String): Boolean
+}
+
 /** SSE 帧写出器：`data: <payload>\n\n`，与 Python 侧 sse-starlette 帧格式一致。 */
-class SseWriter(private val out: OutputStream) {
+class SseWriter(private val out: OutputStream) : EventSink {
     @Volatile var broken = false
         private set
 
-    @Synchronized fun send(payload: String): Boolean {
+    override fun send(payload: String): Boolean = send(payload, null)
+
+    /** `id:` 与 Python 侧一致，便于按 Last-Event-ID 排查/续传。 */
+    @Synchronized fun send(payload: String, eventId: String?): Boolean {
         if (broken) return false
         return try {
-            val frame = "data: " + payload.replace("\n", "\ndata: ") + "\n\n"
-            out.write(frame.toByteArray(StandardCharsets.UTF_8))
+            val b = StringBuilder()
+            if (eventId != null && eventId.isNotEmpty()) b.append("id: ").append(eventId).append('\n')
+            b.append("data: ").append(payload.replace("\n", "\ndata: ")).append("\n\n")
+            out.write(b.toString().toByteArray(StandardCharsets.UTF_8))
+            out.flush()
+            true
+        } catch (_: IOException) {
+            broken = true
+            false
+        }
+    }
+
+    /** SSE 注释帧；长审批等待时每 15 秒一次，避免中间代理把连接当空闲掐掉。 */
+    @Synchronized fun comment(text: String = "ping"): Boolean {
+        if (broken) return false
+        return try {
+            out.write((": " + text + "\n\n").toByteArray(StandardCharsets.UTF_8))
             out.flush()
             true
         } catch (_: IOException) {

@@ -88,11 +88,19 @@ class StoreMigrationTest {
         // 触发升级
         store.getSession(sid)
 
-        // v2 加的 jobs / checkpoints、v3 加的 archives：升级后应能直接读写
+        // v2 加的 jobs / checkpoints、v3 加的 archives、v4 加的 run_events：升级后应能直接读写
         assertEquals(0, store.listJobs().length())
         assertEquals(0, store.getArchives(sid, 10).length())
         store.appendArchive(sid, "升级后写入的摘要")
         assertEquals(1, store.getArchives(sid, 10).length())
+
+        assertEquals(0, store.getRunEvents("old-run", 0).length())
+        store.addRunEvents("old-run", sid, listOf(
+            JSONObject().put("type", "session").put("session_id", sid).put("seq", 1),
+            JSONObject().put("type", "done").put("stop_reason", "end_turn").put("seq", 2),
+        ))
+        assertEquals(2, store.getRunEvents("old-run", 0).length())
+        assertEquals("done", store.getRunStatus("old-run")!!.getString("status"))
 
         val job = store.insertJob(JSONObject().put("name", "新任务")
             .put("trigger_type", "interval").put("expr", "60").put("message", "m"))

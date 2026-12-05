@@ -24,11 +24,16 @@
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/api/chat` | 发送消息，返回 SSE 流。同一会话进行中的消息自动排队 |
+| POST | `/api/chat` | 发送消息，返回 SSE 流。同一会话进行中的消息自动排队；响应头带 `X-Run-Id` |
 | POST | `/api/stop` | 停止该会话当前轮次（置 `cancelled` 并取消任务） |
+| GET | `/api/runs/active?session_id=` | 当前会话的活动 run 元信息；没有则 404 |
+| GET | `/api/runs/{run_id}` | 活动 run 或已结束 run 的轻量状态 |
+| GET | `/api/runs/{run_id}/events?after=N` | 按 seq 重放；活动 run 重放后继续实时订阅，直到终态 |
 
 `POST /api/chat` 请求体：`{"message": str, "session_id"?: str}`。
-响应为 `text/event-stream`，每帧 `data: <json>`：
+响应为 `text/event-stream`，每帧 `data: <json>`，并带 `run_id` 与从 1 开始的
+单调 `seq`；有 `seq` 时同时写 `id:` 行。原生 APK 与 Python agentd 共用这套契约，
+区别只是数据库在各自的私有目录。
 
 | type | 载荷 | 含义 |
 |---|---|---|
@@ -43,6 +48,10 @@
 | `queued` | `message` | 上一轮未结束，本条已排队 |
 | `error` | `message` | 错误 |
 | `done` | `stop_reason`,`usage`? | 结束（end_turn / plan / queued / unconfigured）。`usage` 为本轮累计 `{prompt_tokens, completion_tokens, total_tokens, estimated?}` |
+
+SSE 断开不会取消 run；客户端用 `X-Run-Id` 收到的 `run_id` 和最后消费的 `seq`
+调用 `GET /api/runs/{run_id}/events?after=N`（或带 `Last-Event-ID`）续传。
+游标越过终态时服务端补一个 `done`；事件默认保留 7 天，删除会话会级联删除。
 
 ## 开发工作区
 

@@ -30,6 +30,12 @@ class NativeScheduler(
     private val agent: AgentLoop,
 ) {
     private val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+    /** 事件层管理器；由 ApiRouter 装配后，定时任务也走 run_id/seq 与落库。 */
+    @Volatile private var runManager: RunManager? = null
+
+    fun useRunManager(manager: RunManager) {
+        runManager = manager
+    }
 
     /** 是否有精确闹钟权限（Android 12+）；低版本恒为 true。 */
     fun canScheduleExact(): Boolean {
@@ -143,6 +149,12 @@ class NativeScheduler(
         }
         store.addMessage(sessionId, "system",
             "（定时任务触发：${job.optString("name")}）")
+        // 定时任务也是 run：走事件层，锁屏/后台执行结束后仍可从 SQLite 重放。
+        // 调度线程保持原有「跑完再排下一次」语义，所以 await 到终态。
+        runManager?.start(sessionId, message, headless = true)?.let {
+            it.awaitFinish()
+            return
+        }
         val sink = SseWriter(object : java.io.OutputStream() {
             override fun write(b: Int) {}
             override fun write(b: ByteArray, off: Int, len: Int) {}

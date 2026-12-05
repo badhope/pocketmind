@@ -35,8 +35,16 @@ class ApiRouter(
 
     private val startedAt = System.currentTimeMillis()
     @Volatile private var requestCount = 0
+    /** 原生 run 事件层：HTTP 连接只是订阅者，断线不杀 run。 */
+    private val runManager = RunManager(agent, store)
     /** 工作区能力复用 NativeWorkspace；懒加载，避免不打开工作区也初始化 Git/JGit。 */
     private val workspaceApi by lazy { NativeWorkspaceApi(context) }
+
+    init {
+        // 让定时任务与 /api/chat 共用同一个 RunManager：run_id/seq、落库、
+        // active 查询与断线重放对所有原生 run 是一致的。
+        scheduler.useRunManager(runManager)
+    }
 
     override fun handle(ex: Exchange) {
         requestCount += 1
@@ -133,6 +141,12 @@ class ApiRouter(
             }
             path.startsWith("/api/sessions/") -> sessions(ex, path)
             path == "/api/chat" && ex.method == "POST" -> chat(ex)
+            // 原生事件层：活动 run 元信息 / 按 seq 重放 / run 状态。
+            path == "/api/runs/active" && ex.method == "GET" -> activeRun(ex)
+            path.startsWith("/api/runs/") && path.endsWith("/events") && ex.method == "GET" ->
+                replayRunEvents(ex, path.removePrefix("/api/runs/").removeSuffix("/events"))
+            path.startsWith("/api/runs/") && ex.method == "GET" ->
+                runStatus(ex, path.removePrefix("/api/runs/"))
             path == "/api/stop" && ex.method == "POST" -> {
                 val sid = bodyJson(ex).optString("session_id")
                 ex.respond(200, JSON, JSONObject().put("ok", agent.cancelRun(sid)).toString())
@@ -215,6 +229,8 @@ class ApiRouter(
                 else ex.respond(404, JSON, "{\"error\":\"会话不存在\"}")
             }
             parts.size == 1 && ex.method == "DELETE" -> {
+                // 先置 deleted：收尾事件不能再写回即将删除的 run_events。
+                runManager.markSessionDeleted(sid)
                 // 先停掉在途轮次，否则删完还会写回消息（与 Python cancel_run 同序）
                 agent.cancelRun(sid)
                 // 备份文件在磁盘上，必须删库之前取路径
@@ -334,13 +350,143 @@ class ApiRouter(
         } else if (store.getSession(sid) == null) {
             return ex.respond(404, JSON, "{\"error\":\"会话不存在\"}")
         }
-        val sse = ex.startSse()
+        // run 在独立线程执行；本连接只订阅事件。即使这里写响应失败，
+        // run 也会继续并落库，客户端之后可按 run_id 重放。
+        val run = try {
+            runManager.start(sid, message)
+        } catch (e: Exception) {
+            return ex.respond(500, JSON,
+                JSONObject().put("error", "run_start_failed").put("message", e.message ?: "").toString())
+        }
+        streamRun(ex, run, 0)
+    }
+
+    /** 活动 run：刷新页面/断线后前端用它找 run_id 再重挂。 */
+    private fun activeRun(ex: Exchange) {
+        val sid = ex.query["session_id"] ?: ""
+        val run = runManager.activeForSession(sid)
+        if (run == null) {
+            ex.respond(404, JSON, "{\"error\":\"该会话没有进行中的 run\"}")
+        } else {
+            ex.respond(200, JSON, run.info().toString())
+        }
+    }
+
+    /** 已结束 run 的轻量状态；活动 run 直接给内存快照。 */
+    private fun runStatus(ex: Exchange, runId: String) {
+        if (runId.isBlank() || runId.contains('/')) {
+            return ex.respond(404, JSON, "{\"error\":\"run 不存在\"}")
+        }
+        val active = runManager.find(runId)
+        if (active != null) return ex.respond(200, JSON, active.info().toString())
+        val status = store.getRunStatus(runId)
+            ?: return ex.respond(404, JSON, "{\"error\":\"该 run 不存在或事件已过期\"}")
+        ex.respond(200, JSON, status.toString())
+    }
+
+    /** GET /api/runs/{id}/events?after=N：活动 run 实时跟，结束 run 从 SQLite 重放。 */
+    private fun replayRunEvents(ex: Exchange, runId: String) {
+        if (runId.isBlank() || runId.contains('/')) {
+            return ex.respond(404, JSON, "{\"error\":\"run 不存在\"}")
+        }
+        val after = parseAfter(ex)
+        val active = runManager.find(runId)
+        if (active != null) return streamRun(ex, active, after)
+
+        val events = store.getRunEvents(runId, after)
+        val status = store.getRunStatus(runId)
+        if (status == null && events.length() == 0) {
+            return ex.respond(404, JSON, "{\"error\":\"该 run 不存在或事件已过期\"}")
+        }
+        val sse = try {
+            ex.startSse(mapOf("X-Run-Id" to runId))
+        } catch (_: Exception) {
+            return
+        }
         try {
-            agent.chat(sid, message, sse)
+            var terminal = false
+            for (i in 0 until events.length()) {
+                val ev = events.optJSONObject(i) ?: continue
+                if (!sse.send(ev.toString(), ev.optString("seq"))) return
+                if (isTerminal(ev)) {
+                    terminal = true
+                    break
+                }
+            }
+            if (!terminal) {
+                // 游标已越过终态或落库缺尾帧：补一个 done，客户端不再空等。
+                val last = maxOf(after, status?.optInt("last_seq", after) ?: after)
+                val end = JSONObject()
+                    .put("type", "done")
+                    .put("stop_reason", status?.optString("status", "replayed") ?: "replayed")
+                    .put("run_id", runId)
+                    .put("seq", last + 1)
+                sse.send(end.toString(), (last + 1).toString())
+            }
         } finally {
             sse.close()
         }
     }
+
+    /**
+     * 把 run 事件写到一条 SSE 连接：先重放 after 之后的快照，再实时跟到终态。
+     * 连接断了只取消订阅；run 继续跑，之后可从 SQLite 重放。
+     */
+    private fun streamRun(ex: Exchange, run: AgentRun, after: Int) {
+        val sub = run.subscribe(after)
+        val sse = try {
+            ex.startSse(mapOf("X-Run-Id" to run.runId))
+        } catch (_: Exception) {
+            run.unsubscribe(sub.queue)
+            return
+        }
+        try {
+            var terminal = false
+            for (ev in sub.replay) {
+                if (!sse.send(ev.toString(), ev.optString("seq"))) return
+                if (isTerminal(ev)) {
+                    terminal = true
+                    break
+                }
+            }
+            if (terminal) return
+
+            // 订阅时终态已经早于游标（例如最后一次 done 刚好被消费）：补收尾帧。
+            val term = sub.terminal
+            if (term != null && sub.replay.isEmpty()) {
+                val last = maxOf(after, run.lastSeq())
+                val end = JSONObject()
+                    .put("type", "done")
+                    .put("stop_reason", run.info().optString("status", "replayed"))
+                    .put("run_id", run.runId)
+                    .put("seq", last + 1)
+                sse.send(end.toString(), (last + 1).toString())
+                return
+            }
+
+            while (!sse.broken) {
+                val ev = sub.queue.poll(15, java.util.concurrent.TimeUnit.SECONDS)
+                if (ev == null) {
+                    if (!sse.comment()) break
+                    continue
+                }
+                if (!sse.send(ev.toString(), ev.optString("seq"))) break
+                if (isTerminal(ev)) break
+            }
+        } finally {
+            run.unsubscribe(sub.queue)
+            sse.close()
+        }
+    }
+
+    private fun parseAfter(ex: Exchange): Int {
+        val raw = ex.query["after"] ?: ex.headers["last-event-id"] ?: "0"
+        return (raw.toIntOrNull() ?: 0).coerceAtLeast(0)
+    }
+
+    private fun isTerminal(ev: JSONObject): Boolean =
+        ev.optString("type") == "done" || ev.optString("type") == "error"
+
 
     private fun postApproval(ex: Exchange) {
         val body = bodyJson(ex)
@@ -575,6 +721,11 @@ class ApiRouter(
     private fun bodyJson(ex: Exchange): JSONObject =
         if (ex.body.isEmpty()) JSONObject()
         else try { JSONObject(ex.bodyText()) } catch (_: Exception) { JSONObject() }
+
+    /** 引擎停止时取消在途 run，避免服务重建后旧线程继续写库。 */
+    fun close() {
+        runManager.shutdown()
+    }
 
     private fun esc(s: String) = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ")
 

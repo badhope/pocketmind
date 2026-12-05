@@ -22,7 +22,7 @@
 | **单轮墙钟** | **M1.3 新增** | `harness.py:TurnGuard` | 默认 900 秒；防止后台一轮跑一小时 |
 | **单次模型响应墙钟** | **1.9.13 新增** | `agent.py:_loop` | 默认 180 秒；半开连接不再拖到整轮上限 |
 | **单轮 Token 上限** | **1.9.13 新增** | `harness.py:TurnGuard` | 默认 0（不限）；跨多轮 tool loop 累计，达到即停止后续工具 |
-| **RunContext / 事件契约** | **1.9.14 新增** | `run_context.py`、`main.py:_push_event` | 每个 run 独立 run_id；队列出口统一补 seq，前端/日志按同一契约定位运行 |
+| **RunContext / 事件契约** | **1.9.14 新增 + 1.9.20 原生补齐** | `run_context.py`、`main.py:_push_event`、`AgentRun.kt`、`RunManager.kt` | 每个 run 独立 run_id；队列出口统一补 seq；原生 APK 同样有 X-Run-Id、SQLite 事件日志与断线重放 |
 | **连续重复调用保护** | **M1.3 新增** | `harness.py:TurnGuard` | 同工具同参数超过阈值即拦截，给模型可恢复错误 |
 | **非法工具参数** | **M1.3 新增** | `agent.py:_run_one_tool` | JSON 坏了直接 failed，绝不用 `{}` 执行写/危险工具 |
 | 上下文预算 / 摘要 / 裁剪 | 已有 + **硬闸** | `_load_history`、`_trim`、`harness.fit_context` | 先归档再裁剪；发送前按预算做最后硬裁剪，保持 tool 对 |
@@ -103,6 +103,27 @@ seq 继续。`POST /api/chat` 响应头带 `X-Run-Id`，首帧丢失也能续传
 主动取消入口。
 排队 envelope 仍是短连接摘要，不属于可重放 run。
 
+### 原生 Kotlin 的同一事件层（1.9.20）
+
+APK 不启动 Python，因此上节能力必须在 Kotlin 侧再实现一遍，否则「装 APK」与
+「跑 agentd」会出现两套行为。1.9.20 的实现对应：
+
+- `AgentRun`：`run_id + seq` 装饰、内存事件日志、订阅队列、终态、异步批量
+  落库；`emit` 先追加再投递，订阅与快照在同一把锁内完成。
+- `RunManager`：每条用户消息一个 run，Agent 循环在独立线程执行，HTTP 只是
+  订阅者；SSE 断开只 `unsubscribe`，`/api/stop` 或删会话才 cancel。
+- `Store` v4：`run_events(id, run_id, session_id, seq, event, created_at)`
+  与 `UNIQUE(run_id, seq)`；默认保留 7 天，`deleteSession` 级联删除。
+- 路由：`POST /api/chat` 带 `X-Run-Id`；`GET /api/runs/active?session_id=`、
+  `GET /api/runs/{id}`、`GET /api/runs/{id}/events?after=N` 与
+  `Last-Event-ID` 全部在原生引擎可用。
+- `NativeScheduler` / `JobAlarmReceiver` 也走 `RunManager`，定时任务的
+  headless run 同样有可重放的终态。
+
+边界：原生事件层与 Python 使用同一 HTTP/SSE 契约，但数据库是 APK 私有
+`filesDir` 下的 `pocketmind.db`，不与 Termux 的 agentd 共用；两套 run 事件
+不跨运行时迁移。原生工具仍串行，没有 Python 的只读并发池。
+
 ### 上下文硬闸
 
 `fit_context(messages, budget_tokens)` 在每次发给模型前运行：
@@ -145,6 +166,8 @@ M1.2 的 Git 面板是给人用的；这一层补的是**模型自己能用**的
 - 原生 Kotlin 引擎已同步补齐：配置化链长/重试、单轮墙钟、重复调用拦截、
   非法参数拒绝、预算硬闸、auto_compress；`HarnessTest.kt` 覆盖前四项。
   1.9.19 又补了 `ToolOutputBudget`（本轮累计 45%）、`meta.reasoning` 落库与
-  `ReasoningContext` 回传（auto 只认 DeepSeek V4/V3.2）。原生逐块冲突 UI 已在
-  M1.14 补齐；工具执行仍是串行，Python 的只读并发池没有下放到手机端。
+  `ReasoningContext` 回传（auto 只认 DeepSeek V4/V3.2）。1.9.20 补了原生
+  `AgentRun/RunManager` 事件层（run_id/seq、SQLite 重放、断线不取消）。
+  原生逐块冲突 UI 已在 M1.14 补齐；工具执行仍是串行，Python 的只读并发池
+  没有下放到手机端。
 - 这些是能力边界，不是回归；新增项均由 p40 与后端门禁锁定。

@@ -209,7 +209,8 @@ What the native engine covers today: chat (SSE), all three permission modes,
 server-enforced approvals, 37 phone/file/knowledge/system tools via Android
 APIs, sessions, export/import, search, a real `/system/bin/sh`, and scheduled
 jobs (AlarmManager with cron/interval/one-shot triggers that survive screen
-lock and reboot), plus undoable file writes and deletes. What stays Termux-only
+lock and reboot), durable run events (`X-Run-Id`, SQLite replay, disconnect
+does not cancel), plus undoable file writes and deletes. What stays Termux-only
 (the app says so explicitly instead of faking it): MCP, the Telegram gateway,
 the skills directory and the subagent. For those, use Option B.
 

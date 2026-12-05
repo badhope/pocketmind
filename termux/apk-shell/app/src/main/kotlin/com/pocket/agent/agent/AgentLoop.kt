@@ -4,7 +4,7 @@ import com.pocket.agent.data.SettingsStore
 import com.pocket.agent.data.Store
 import com.pocket.agent.llm.LlmClient
 import com.pocket.agent.llm.ReasoningContext
-import com.pocket.agent.runtime.SseWriter
+import com.pocket.agent.runtime.EventSink
 import com.pocket.agent.skills.SkillRegistry
 import com.pocket.agent.tools.DeviceEnv
 import com.pocket.agent.tools.ToolDef
@@ -33,7 +33,11 @@ class AgentLoop(
     val llmFactory: (SettingsStore.LlmConfig) -> LlmClient = { LlmClient(it) },
 ) {
     /** 每会话进行中的循环：用于排队与 /api/stop。 */
-    class Run(val pending: ArrayDeque<String> = ArrayDeque()) {
+    class Run(
+        /** 本 run 的稳定标识；事件层用它对 SSE 断线后的重放定位。 */
+        val runId: String = Store.newId(),
+        val pending: ArrayDeque<String> = ArrayDeque(),
+    ) {
         @Volatile var cancelled = false
         @Volatile var awaitingApproval: PendingApproval? = null
     }
@@ -83,10 +87,17 @@ class AgentLoop(
 
     fun isRunning(sessionId: String): Boolean = runs.containsKey(sessionId)
 
+    /** 当前会话的活动 run；没有则 null。事件层据此决定 active 端点返回谁。 */
+    fun activeRun(sessionId: String): Run? = runs[sessionId]
+
     fun cancelRun(sessionId: String): Boolean {
         val r = runs[sessionId] ?: return false
         r.cancelled = true
         return true
+    }
+
+    fun cancelAll() {
+        runs.values.forEach { it.cancelled = true }
     }
 
     fun pendingFor(sessionId: String): List<PendingApproval> =
@@ -101,8 +112,11 @@ class AgentLoop(
                 .put("total_tokens", totalPrompt + totalCompletion))
 
     /**
-     * 处理一条用户消息（阻塞，占用连接线程直到 done/error）。
-     * emit 直接写 SSE；审批等待期间流保持打开（帧不发，连接不断）。
+     * 处理一条用户消息（阻塞）。
+     *
+     * 事件出口是 [EventSink] 而不是 HTTP 连接：生产环境接 `RunEventSink`，
+     * 由 run 事件层负责 run_id/seq、落库与广播；测试可直接接 `SseWriter`。
+     * 审批等待期间不产生帧，但 run 本身不受连接存活影响。
      *
      * [headless]：无人在看界面（定时任务触发）。此时需要审批的工具**直接拒绝**，
      * 不再等 120 秒——后台没有任何人能点批准，等满只会让任务白转两分钟，
@@ -111,12 +125,13 @@ class AgentLoop(
     fun chat(
         sessionId: String,
         message: String,
-        sse: SseWriter,
+        sse: EventSink,
         headless: Boolean = false,
         allowedTools: Set<String>? = null,
+        runId: String? = null,
     ) {
         sse.send(JSONObject().put("type", "session").put("session_id", sessionId).toString())
-        val run = Run()
+        val run = Run(runId ?: Store.newId())
         val existing = runs.putIfAbsent(sessionId, run)
         if (existing != null) {
             existing.pending.addLast(message)
@@ -147,7 +162,7 @@ class AgentLoop(
         sessionId: String,
         message: String,
         run: Run,
-        sse: SseWriter,
+        sse: EventSink,
         headless: Boolean = false,
         allowedTools: Set<String>? = null,
     ) {
@@ -374,7 +389,7 @@ class AgentLoop(
         sessionId: String,
         run: Run,
         env: DeviceEnv,
-        sse: SseWriter,
+        sse: EventSink,
         messages: JSONArray,
         tid: String,
         name: String,
