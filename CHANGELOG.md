@@ -9,6 +9,21 @@ Release mechanics are documented in [docs/VERSIONING.md](docs/VERSIONING.md).
 > Entries from 1.2.1 onward are written in English. Entries for 1.2.0 and earlier
 > are preserved verbatim in their original language as a historical record.
 
+## [1.9.12] - 2026-12-05
+
+### Fixed
+
+- **Tool result budget**: `context.budget_tokens=0` now also raises the single
+  tool-result cap from the old 6000-character fallback to the resolved model
+  budget's 15% (still capped at 60K). Previously the auto context budget only
+  governed `fit_context`, so a 128K model could still have every tool result
+  clipped at 6000 characters.
+
+### Tests
+
+- p44 now asserts the automatic budget applies to `_tool_result_limited` while
+  the 60K hard cap and the no-settings fallback remain intact.
+
 ## [1.9.11] - 2026-12-05
 
 ### Changed

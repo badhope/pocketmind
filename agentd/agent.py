@@ -128,6 +128,13 @@ def _tool_result_limited(text: str, settings) -> str:
         else:
             ctx = {}
         budget = int((ctx or {}).get("budget_tokens", 0) or 0)
+        if budget <= 0:
+            # 与 fit_context 共用同一个「0 = 自动」口径：否则长上下文模型虽然
+            # 拿到了 96K 预算，单条工具结果仍被 6000 字符硬截断，预算只生效一半。
+            try:
+                budget = effective_context_budget(0, resolve_model_profile(settings.get()))
+            except Exception:  # noqa: BLE001 —— 取不到设置时退回默认硬截断
+                budget = 0
         if budget > 0:
             # 单条工具结果的预算上限。
             # 必须有**硬顶**：按比例算时 budget=200000 会给出 12 万字符（≈3 万 token），

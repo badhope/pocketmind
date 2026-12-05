@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from agentd.agent import Agent  # noqa: E402
+from agentd.agent import Agent, _tool_result_limited  # noqa: E402
 from agentd.config import Settings  # noqa: E402
 from agentd.model_catalog import (  # noqa: E402
     effective_context_budget,
@@ -76,6 +76,10 @@ def main() -> int:
         limits = a._runtime_limits()
         check("Agent 的 budget=0 走自动预算", limits["budget_tokens"] == 96_000, str(limits))
         check("Agent 暴露模型能力", limits["model_profile"].context_window == 128_000)
+        # 自动预算必须同样作用于单条工具结果；否则大窗口模型仍被 6000 字硬截断。
+        out = _tool_result_limited("x" * 100_000, s)
+        check("工具结果按自动预算放大（>6000 字符）", len(out) > 6_000, str(len(out)))
+        check("工具结果仍受 60K 硬顶", len(out) <= 60_000, str(len(out)))
 
     print(f"\n结果: {checks - failed} 通过 / {failed} 失败")
     return 1 if failed else 0
