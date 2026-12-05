@@ -1,24 +1,24 @@
-fastapi>=0.115,<1
+fastapi>=0.165.0,<1
 # 注意：不要用 uvicorn[standard]。[standard] 会拉入 uvloop / httptools——二者在
 # Termux(aarch64/bionic) 上没有可用 wheel，必须本地编译，极易失败。本机低并发场景
 # 下 uvicorn 自带的纯 Python h11 完全够用，因此这里只装裸 uvicorn。
 uvicorn>=0.30
-openai>=1.40
+openai>=3.60.0
 # 上限 <4：3.11 把 util.timezone 从 pytz 工厂换成了 datetime.timezone 类，
 # 曾让时区解析静默退化成 UTC（见 docs/audit-2026-10-29.md B2）。4.x 还会有破坏性变更，
 # 升级时须重跑 smoke/p32。
 apscheduler>=3.10,<4
-sse-starlette>=2.1
+sse-starlette>=3.7.1
 # 上限不是摆设：pydantic v3 会改 API，而 >=2.0 会在某天被 pip 静默升上去，
 # 然后所有用户在重装时一起挂（本仓库已经因为 mcp 1.x→2.x 的改名做过一次兼容分支）。
 # 锁大版本 = 可预测的升级点；需要 v3 时改这里并跑全量回归。
-pydantic>=2.0,<3
-pydantic-settings>=2.0,<3
+pydantic>=2.14.4,<3
+pydantic-settings>=2.16.3,<3
 mcp>=1.0
-sqlalchemy[asyncio]>=2.0,<3
+sqlalchemy[asyncio]>=2.1.9,<3
 aiosqlite>=0.19
 # fastapi 传递依赖：python-multipart 0.0.20 有多个 CVE（PYSEC-2026-*），这里显式抬地板
-python-multipart>=0.0.31
+python-multipart>=0.0.34
 # 全局限流（main.py 的 create_app 无条件挂载 rate_limit 中间件）
 slowapi>=0.1.9
 # OpenTelemetry 可观测性（main.py 的 create_app 无条件调用 setup_telemetry）
