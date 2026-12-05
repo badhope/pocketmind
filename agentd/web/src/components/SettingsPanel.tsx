@@ -704,10 +704,10 @@ export function SettingsPanel({
         </CollapsibleGroup>
 
         {/* 上下文与记忆 */}
-        <CollapsibleGroup title="上下文与记忆" summary={form.context?.budget_tokens ? `${form.context.budget_tokens} tokens` : "不限制预算"}>
+        <CollapsibleGroup title="上下文与记忆" summary={form.context?.budget_tokens ? `${form.context.budget_tokens} tokens` : "自动（按模型窗口）"}>
           <NumberField
             id="cfg-budget"
-            label="记住多长的对话（0 = 不限，推荐留空）"
+            label="记住多长的对话（0 = 自动）"
             value={form.context?.budget_tokens ?? 0}
             min={0}
             max={200000}
@@ -717,7 +717,7 @@ export function SettingsPanel({
                 f ? { ...f, context: { ...(f.context ?? { budget_tokens: 0, auto_compress: true, compress_threshold: 0.8 }), budget_tokens: n || 0 } } : f
               )
             }
-            hint="单位是 token（约 1.5 个汉字算 1 个）。留 0 交给程序自动判断；填小了会更容易忘记前文，填大了更耗 token 费用。"
+            hint="单位是 token（约 1.5 个汉字算 1 个）。留 0 按当前模型窗口的 75% 自动计算；填小了会更容易忘记前文，填大了更耗 token 费用。"
           />
           <NumberField
             id="cfg-threshold"

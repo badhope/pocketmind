@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException
 from sqlalchemy import text
 
 from ..config import PRESETS
+from ..model_catalog import effective_context_budget, resolve_model_profile
 from .deps import ApiDeps
 
 
@@ -73,17 +74,34 @@ def build_router(deps: ApiDeps) -> APIRouter:
 
     @router.get("/providers")
     async def providers():
+        # 给静态预设补上模型能力：前端可以据此显示「这个模型大约能吃多少上下文」，
+        # 也让 budget=0 的「自动」有真实依据，而不是靠猜。
+        catalog = []
+        for p in PRESETS:
+            profile = resolve_model_profile(
+                {"llm": {"provider": p["id"], "model": p["model"], "base_url": p["base_url"]}}
+            )
+            catalog.append(
+                {
+                    **p,
+                    "context_window": profile.context_window,
+                    "context_budget": effective_context_budget(0, profile),
+                }
+            )
         # 如果开了 LiteLLM：动态补充「liteLLM 统一网关」选项
         if deps.settings.use_litellm():
+            current = resolve_model_profile(deps.settings.get())
             return {
-                "providers": PRESETS,
+                "providers": catalog,
                 "litellm": {
                     "enabled": True,
                     "primary_model": deps.settings.litellm_cfg().get("model", ""),
                     "note": "已启用 LiteLLM 统一网关，可在设置中配置任意模型（provider/model 格式）",
+                    "context_window": current.context_window,
+                    "context_budget": effective_context_budget(0, current),
                 },
             }
-        return {"providers": PRESETS}
+        return {"providers": catalog}
 
     @router.post("/llm/test")
     async def llm_test():
@@ -163,8 +181,12 @@ def build_router(deps: ApiDeps) -> APIRouter:
         """
         from .. import metrics as _m
 
+        profile = resolve_model_profile(deps.settings.get())
+        raw_budget = deps.settings.context_cfg().get("budget_tokens", 0)
         return {
             "use_litellm": deps.settings.use_litellm(),
+            "model_profile": profile.to_dict(),
+            "context_budget_tokens": effective_context_budget(raw_budget, profile),
             "litellm_cfg": {
                 k: v for k, v in deps.settings.litellm_cfg().items()
                 if k != "api_key"

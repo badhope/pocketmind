@@ -21,6 +21,7 @@ from .harness import TurnGuard, fit_context
 from .mem0_memory import Mem0Memory
 from .memory import Store
 from .mock_llm import MockLLM
+from .model_catalog import effective_context_budget, is_reasoning_model, resolve_model_profile
 from .tools import call_tool, get_tool, schemas
 from .tools import ctx as tool_ctx
 
@@ -327,6 +328,11 @@ class Agent:
             except (TypeError, ValueError):
                 return default
 
+        try:
+            cfg = self.settings.get()
+        except Exception:  # noqa: BLE001 —— 配置读取失败不阻塞对话
+            cfg = {}
+        profile = resolve_model_profile(cfg)
         return {
             "mem_cfg": mem_cfg,
             "max_iters": _int(agent_cfg, "max_tool_chain_depth", MAX_ITERATIONS, 1, 100),
@@ -334,9 +340,14 @@ class Agent:
             "max_turn_seconds": _int(agent_cfg, "max_turn_seconds", 900, 0, 3600),
             "repeat_tool_limit": _int(agent_cfg, "repeat_tool_limit", 3, 0, 10),
             "search_limit": _int(mem_cfg, "search_limit", 5, 1, 20),
-            "budget_tokens": _int(ctx_cfg, "budget_tokens", 0, 0, 200_000),
+            # budget=0 在设置面板里是「自动」：按模型窗口的 75% 计算，
+            # 不再等于「不限制」。显式正数仍然原样生效。
+            "budget_tokens": effective_context_budget(
+                _int(ctx_cfg, "budget_tokens", 0, 0, 200_000), profile
+            ),
             "auto_compress": bool(ctx_cfg.get("auto_compress", True)),
             "compress_threshold": _float(ctx_cfg, "compress_threshold", 0.8, 0.5, 0.95),
+            "model_profile": profile,
         }
 
     def _build_system_prefix(self, tools: list[dict]) -> list[dict]:
@@ -553,16 +564,7 @@ class Agent:
         这样 deepseek_r1 能命中，但 claritan_r1_7b 不会误触。
         """
         llm = self.settings.get().get("llm", {})
-        m = str(llm.get("model", "")).lower().replace("-", "_").replace(".", "_")
-        # "r1" 不放在集合里做 token 交集：model 名里含 "r1"  substr 的普通模型太多
-        # （claritan_r1_7b、mistral_r1 等），必须用后缀 "_r1" 精确匹配
-        reasoning_words = {"reasoner", "thinking", "reasoning", "think"}
-        if set(m.split("_")) & reasoning_words:
-            return True
-        # 后缀精确匹配（避免子串误报）+ 特定前缀
-        if m.endswith(("_r1", "_thinking", "_reasoner")):
-            return True
-        return m.startswith(("deepseek_r1", "deepseek_think"))
+        return is_reasoning_model(str(llm.get("model", "")))
 
     async def chat(
         self,

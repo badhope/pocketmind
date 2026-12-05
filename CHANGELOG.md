@@ -9,6 +9,30 @@ Release mechanics are documented in [docs/VERSIONING.md](docs/VERSIONING.md).
 > Entries from 1.2.1 onward are written in English. Entries for 1.2.0 and earlier
 > are preserved verbatim in their original language as a historical record.
 
+## [1.9.11] - 2026-12-05
+
+### Changed
+
+- **Model capability catalog**: new `agentd/model_catalog.py` resolves the
+  active model's context window, tool/reasoning flags and whether the value is
+  model-specific, provider-default or a conservative 32K fallback. No tokenizer
+  or vendor SDK was added.
+- **Automatic context budget**: `context.budget_tokens=0` now means "auto" as
+  the settings panel already claimed: 75% of the resolved model window, capped
+  at 200K. Explicit positive values are unchanged. This fixes long sessions
+  silently running without any token budget.
+- `/api/providers` and `/api/stats` now expose `context_window`,
+  `context_budget` and the resolved `model_profile`; the settings panel copy
+  says "自动（按模型窗口）" instead of "不限".
+- Reasoning-model detection moved into the catalog module with the same
+  exact-match heuristic, so `claritan-r1-7b` still does not get misclassified.
+
+### Tests
+
+- New `smoke/p44_model_catalog_test.py` covers model/provider resolution,
+  75% auto budget, explicit budgets, the 200K cap and reasoning heuristics.
+- Backend gate: 60 / 60; p14 / p37 / MCP / security remain green.
+
 ## [1.9.10] - 2026-12-05
 
 ### Changed
