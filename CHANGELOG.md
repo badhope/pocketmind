@@ -9,6 +9,38 @@ Release mechanics are documented in [docs/VERSIONING.md](docs/VERSIONING.md).
 > Entries from 1.2.1 onward are written in English. Entries for 1.2.0 and earlier
 > are preserved verbatim in their original language as a historical record.
 
+## [1.9.15] - 2026-12-05
+
+### Added
+
+- **Tool runtime protocol** (`agentd/tools/runtime.py`): unified `parse_tool_call`
+  (plain JSON, fenced JSON, object arguments), cumulative `ToolOutputBudget`,
+  and `parallel_safe` classification. Bad arguments are rejected, never
+  silently replaced with `{}`.
+- **Read-only parallel execution**: when one assistant message contains only
+  known local read-only tools, they run concurrently (max 4) and results are
+  committed in original tool_call order. Any write/danger/unknown tool falls
+  back to the existing serial path.
+- **Strict schema validation**: schemas are deep-copied and recursively marked
+  `additionalProperties: false`; pydantic models now validate nested objects,
+  arrays and enums. Registry definitions are no longer polluted by schema
+  rendering.
+- **Tool/context budget alignment**: tool schema tokens are deducted from
+  `context.budget_tokens` before history and message fitting; a schema that
+  alone exceeds the budget stops the run before sending an impossible request.
+  Per-result 15% cap now sits inside a per-turn 45% cumulative cap (8K–240K
+  characters).
+- `/api/tools` exposes `schema_chars`, `approx_schema_tokens`, `parallel_safe`
+  and group counts; `tool_update` events carry `truncated`, `output_chars`,
+  `duration_ms`, `parallel`.
+
+### Tests
+
+- `smoke/p47_tool_runtime_test.py`: 33 checks.
+- `smoke/p48_tool_parallel_test.py`: 10 checks.
+- `smoke/p49_tool_context_test.py`: 8 checks.
+- Backend gate: 65 / 65.
+
 ## [1.9.14] - 2026-12-05
 
 ### Added

@@ -18,13 +18,14 @@ from . import metrics as _m
 from . import permissions
 from .config import Settings
 from .diff_preview import preview_tool_call
-from .harness import TurnGuard, fit_context
+from .harness import TurnGuard, estimate_tools, fit_context
 from .mem0_memory import Mem0Memory
 from .memory import Store
 from .mock_llm import MockLLM
 from .model_catalog import effective_context_budget, is_reasoning_model, resolve_model_profile
 from .tools import call_tool, get_tool, schemas
 from .tools import ctx as tool_ctx
+from .tools.runtime import ToolOutputBudget, parse_tool_call
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +36,7 @@ MAX_CONTEXT = 80         # 上下文消息上限，超出做安全裁剪（消�
 MAX_HISTORY_WINDOW = 60  # 长程记忆分页：近期原始消息窗口，更早的历史滚动归档为摘要
 MAX_TOOL_TEXT = 6000     # 回传给模型的工具结果默认上限
 MAX_TOOL_TEXT_HARD_CAP = 60_000  # 按预算放大时的硬顶（约 1.5 万 token）
+MAX_PARALLEL_TOOLS = 4           # 只读工具并发上限，避免一次拉满手机 IO/网络
 CHARS_PER_TOKEN = 4      # 粗略 token 估算口径（与 _tool_result_limited 保持一致）
 
 Emit = Callable[[dict], Awaitable[None]]
@@ -112,13 +114,11 @@ def _trim(messages: list[dict], maxn: int = MAX_CONTEXT) -> list[dict]:
     return messages[:1] + messages[i:] if messages and messages[0]["role"] == "system" and i > 0 else messages[i:]
 
 
-def _tool_result_limited(text: str, settings) -> str:
-    """按上下文预算裁剪工具结果（P1 Token 级预算）。
+def _tool_text_limit(settings) -> int:
+    """单条工具结果的字符上限（上下文预算的 15%，带硬顶）。
 
-    - settings.context.budget_tokens > 0 时：按预算 15% 估算单条工具结果上限
-      （×4 字符/token 粗略换算），至少 400 字符；
-    - 否则回退 MAX_TOOL_TEXT 硬截断。
-    超限时保留首尾摘要（中间省略），避免丢失关键头部/尾部信息。
+    与累计预算的关系：这里只决定「单条能放多少」，一轮多次调用由
+    ``ToolOutputBudget`` 控制总量；显式预算和自动预算共用同一口径。
     """
     limit = MAX_TOOL_TEXT
     try:
@@ -130,20 +130,20 @@ def _tool_result_limited(text: str, settings) -> str:
             ctx = {}
         budget = int((ctx or {}).get("budget_tokens", 0) or 0)
         if budget <= 0:
-            # 与 fit_context 共用同一个「0 = 自动」口径：否则长上下文模型虽然
-            # 拿到了 96K 预算，单条工具结果仍被 6000 字符硬截断，预算只生效一半。
             try:
                 budget = effective_context_budget(0, resolve_model_profile(settings.get()))
             except Exception:  # noqa: BLE001 —— 取不到设置时退回默认硬截断
                 budget = 0
         if budget > 0:
-            # 单条工具结果的预算上限。
-            # 必须有**硬顶**：按比例算时 budget=200000 会给出 12 万字符（≈3 万 token），
-            # 一条 cat 大文件的结果就能把整个上下文挤爆（手机更明显）。
-            # 60000 字符 ≈ 1.5 万 token，已是单条工具结果的实际上限。
             limit = max(400, min(int(budget * 0.15 * 4), MAX_TOOL_TEXT_HARD_CAP))
     except Exception:  # noqa: BLE001
         limit = MAX_TOOL_TEXT
+    return limit
+
+
+def _tool_result_limited(text: str, settings) -> str:
+    """兼容旧调用点的单条裁剪入口（保留原有首尾摘要行为）。"""
+    limit = _tool_text_limit(settings)
     if len(text) <= limit:
         return text
     half = max(40, limit // 2 - 30)
@@ -584,15 +584,22 @@ class Agent:
         ask_approval: AskApproval | None = None,
     ) -> None:
         mode = self.settings.permission_mode()
-        tools = [] if mode == "chat" else schemas()
         # 每次 chat 重置本轮累计用量（同一个 Agent 实例可能被队列续跑复用）
         self._turn_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         limits = self._runtime_limits()
+        profile = limits["model_profile"]
+        # 模型能力层与工具层对齐：chat 模式不发工具；模型目录声明不支持工具时
+        # 也不发，避免端点报 400 或模型把 schema 当正文复述。
+        tools = [] if mode == "chat" or not profile.supports_tools else schemas()
         mem_cfg = limits["mem_cfg"]
         max_iters = limits["max_iters"]
         retries = limits["retries"]
         search_limit = limits["search_limit"]
         budget_tokens = limits["budget_tokens"]
+        # 工具 schema 是独立于 messages 的固定输入，必须先占预算；否则历史窗口
+        # 按全额加载，最后 fit_context 只能丢工具结果来还债。
+        schema_tokens = estimate_tools(tools)
+        message_budget = max(0, budget_tokens - schema_tokens) if budget_tokens > 0 else 0
         auto_compress = limits["auto_compress"]
         compress_threshold = limits["compress_threshold"]
 
@@ -604,7 +611,7 @@ class Agent:
         messages.extend(await self._load_history(
             session_id=session_id,
             mem_cfg=mem_cfg,
-            budget_tokens=budget_tokens,
+            budget_tokens=message_budget,
             auto_compress=auto_compress,
             compress_threshold=compress_threshold,
         ))
@@ -662,18 +669,32 @@ class Agent:
         )
         max_llm_seconds = float(limits["max_llm_seconds"])
         budget_tokens = int(limits["budget_tokens"])
+        schema_tokens = estimate_tools(tools)
+        # 工具 schema 不是 messages，但同样占模型窗口；预算必须一起扣。
+        message_budget = max(0, budget_tokens - schema_tokens) if budget_tokens > 0 else 0
+        tool_budget = ToolOutputBudget.from_budget_tokens(message_budget)
         for _ in range(max_iters):
             if guard.timed_out():
                 await emit({"type": "error", "message": "本轮对话超过时间上限，已自动停止"})
                 return
             messages = _trim(messages)
-            fitted, estimated = fit_context(messages, budget_tokens)
+            if budget_tokens > 0 and schema_tokens >= budget_tokens:
+                await emit({
+                    "type": "error",
+                    "message": (
+                        f"工具定义本身已占 {schema_tokens} tokens，超过总预算 {budget_tokens}："
+                        "请调大 context.budget_tokens 或减少启用工具"
+                    ),
+                })
+                return
+            fitted, estimated = fit_context(messages, message_budget)
             if fitted is None:
                 await emit({
                     "type": "error",
                     "message": (
-                        f"上下文超过预算（约 {estimated} tokens，预算 {budget_tokens}）："
-                        "请缩短问题、减少工具输出，或调大 context.budget_tokens"
+                        f"上下文超过预算（消息约 {estimated} + 工具定义 {schema_tokens}"
+                        f" / 总预算 {budget_tokens}）：请缩短问题、减少工具输出，"
+                        "或调大 context.budget_tokens"
                     ),
                 })
                 return
@@ -739,11 +760,11 @@ class Agent:
                 })
                 return
 
-            for call in calls_list:
-                await self._run_one_tool(
-                    session_id=session_id, call=call, messages=messages, emit=emit,
-                    ask_approval=ask_approval, mode=mode, retries=retries, guard=guard,
-                )
+            await self._run_tool_batch(
+                session_id=session_id, calls=calls_list, messages=messages, emit=emit,
+                ask_approval=ask_approval, mode=mode, retries=retries, guard=guard,
+                tool_budget=tool_budget,
+            )
 
         await emit({"type": "error", "message": "工具调用次数过多，已自动停止"})
 
@@ -933,6 +954,164 @@ class Agent:
         except Exception:  # noqa: BLE001 —— 备份登记失败仅失去撤销能力
             return False
 
+    async def _finish_tool(
+        self,
+        *,
+        session_id: str,
+        tid: str,
+        name: str,
+        messages: list[dict],
+        emit: Emit,
+        result: dict,
+        status: str,
+        undoable: bool,
+        tool_budget: ToolOutputBudget,
+        parallel: bool = False,
+        duration_ms: float = 0.0,
+    ) -> None:
+        """统一工具出口：累计预算裁剪 → 事件 → 回填 messages → 落库。
+
+        并发执行时结果仍按模型给出的调用顺序逐条提交，避免 messages 顺序
+        与 assistant(tool_calls) 不一致；事件带 parallel 标记，前端可区分。
+        """
+        raw_text = json.dumps(result, ensure_ascii=False)
+        limited, truncated, raw_chars = tool_budget.clip(raw_text, _tool_text_limit(self.settings))
+        update = {
+            "type": "tool_update", "id": tid, "name": name,
+            "status": status, "result": result, "undoable": undoable,
+            "truncated": truncated, "output_chars": raw_chars,
+        }
+        if parallel:
+            update["parallel"] = True
+        if duration_ms > 0:
+            update["duration_ms"] = round(duration_ms, 1)
+        await emit(update)
+        messages.append({"role": "tool", "tool_call_id": tid, "content": limited})
+        await self.store.add_message(
+            session_id, "tool", limited,
+            {"tool_call_id": tid, "name": name, "status": status, "truncated": truncated},
+        )
+
+    def _can_parallel(self, calls: list[dict], mode: str) -> bool:
+        """整批并发的前提：全部是已知、只读、无黑名单的本地工具。
+
+        只要混入一个 write/danger/未知工具就整批串行，保证副作用顺序与审批
+        语义不变；这是「并发是优化，不是语义改变」的边界。
+        """
+        if len(calls) < 2 or mode == "chat":
+            return False
+        for call in calls:
+            parsed = parse_tool_call(call)
+            if parsed.error:
+                return False
+            tool = get_tool(parsed.name)
+            if tool is None or not tool.parallel_safe:
+                return False
+            if self._deny_check is not None and self._deny_check(parsed.name):
+                return False
+        return True
+
+    async def _run_tool_batch(
+        self,
+        *,
+        session_id: str,
+        calls: list[dict],
+        messages: list[dict],
+        emit: Emit,
+        ask_approval: AskApproval | None,
+        mode: str,
+        retries: int,
+        guard: TurnGuard | None,
+        tool_budget: ToolOutputBudget,
+    ) -> None:
+        """一批 tool_calls 的调度入口：全只读则并发，否则保持原串行语义。"""
+        if not calls:
+            return
+        if self._can_parallel(calls, mode):
+            await self._run_parallel_tools(
+                session_id=session_id, calls=calls, messages=messages, emit=emit,
+                retries=retries, guard=guard, tool_budget=tool_budget,
+            )
+            return
+        for call in calls:
+            await self._run_one_tool(
+                session_id=session_id, call=call, messages=messages, emit=emit,
+                ask_approval=ask_approval, mode=mode, retries=retries, guard=guard,
+                tool_budget=tool_budget,
+            )
+
+    async def _execute_parallel_call(
+        self, parsed, retries: int, sem: asyncio.Semaphore
+    ) -> tuple[dict, float]:
+        """并发池里的单次执行：限流 + 计时 + 指标。"""
+        async with sem:
+            t0 = time.perf_counter()
+            result = await call_tool(parsed.name, parsed.args, retries=retries)
+            duration = time.perf_counter() - t0
+            _m.record_tool(
+                parsed.name, duration,
+                not (result.get("error") or result.get("error_code")),
+            )
+            return result, duration
+
+    async def _run_parallel_tools(
+        self,
+        *,
+        session_id: str,
+        calls: list[dict],
+        messages: list[dict],
+        emit: Emit,
+        retries: int,
+        guard: TurnGuard | None,
+        tool_budget: ToolOutputBudget,
+    ) -> None:
+        """只读工具并发执行；结果按原调用顺序提交。
+
+        模型经常一次发 3-5 个 read_file/grep/glob，串行时每个都等满 120 秒上限
+        就会拖到整轮墙钟；只读工具没有副作用，可以安全地一起跑。写/危险/未知
+        工具仍走串行路径，审批和 checkpoint 语义完全不变。
+        """
+        parsed_list = [parse_tool_call(call) for call in calls]
+        sem = asyncio.Semaphore(MAX_PARALLEL_TOOLS)
+        entries: list[dict] = []
+        for parsed in parsed_list:
+            await emit({
+                "type": "tool_start", "id": parsed.id, "name": parsed.name,
+                "input": parsed.args, "preview": preview_tool_call(parsed.name, parsed.args),
+                "parallel": True,
+            })
+            blocked = guard.note_tool(parsed.name, parsed.args) if guard is not None else ""
+            if blocked:
+                entries.append({
+                    "parsed": parsed, "result": {"error": blocked, "error_code": "repeat_tool_call"},
+                    "status": "failed", "duration": 0.0, "task": None,
+                })
+                continue
+            task = asyncio.create_task(self._execute_parallel_call(parsed, retries, sem))
+            entries.append({"parsed": parsed, "task": task})
+        tasks = [e["task"] for e in entries if e.get("task") is not None]
+        if tasks:
+            await asyncio.gather(*tasks)
+
+        for entry in entries:
+            parsed = entry["parsed"]
+            if entry.get("task") is not None:
+                result, duration = await entry["task"]
+                entry["result"] = result
+                entry["duration"] = duration
+                entry["status"] = (
+                    "failed" if result.get("error") or result.get("error_code") else "completed"
+                )
+            undoable = await self._record_checkpoint(
+                session_id, parsed.id, parsed.name, entry["result"].pop("_ckpt", None)
+            )
+            await self._finish_tool(
+                session_id=session_id, tid=parsed.id, name=parsed.name,
+                messages=messages, emit=emit, result=entry["result"],
+                status=entry["status"], undoable=undoable, tool_budget=tool_budget,
+                parallel=True, duration_ms=entry["duration"] * 1000,
+            )
+
     async def _run_one_tool(
         self,
         *,
@@ -944,48 +1123,27 @@ class Agent:
         mode: str,
         retries: int,
         guard: TurnGuard | None = None,
+        tool_budget: ToolOutputBudget | None = None,
     ) -> None:
-        """执行单个工具调用：审批 → 执行 → 备份 → 状态 → 落库。
-
-        每个 tool_call 都要走完整条链路，抽出后 _loop 不必再嵌套五层。
-        """
-        tid = call["id"]
-        name = call["function"]["name"]
-        raw_args = call["function"].get("arguments") or "{}"
-        args_error = ""
-        args: dict = {}
-        if isinstance(raw_args, str) and raw_args.strip():
-            try:
-                parsed = json.loads(raw_args)
-            except json.JSONDecodeError as exc:
-                args_error = f"工具参数不是合法 JSON：{exc.msg}（位置 {exc.pos}）"
-                parsed = {}
-            if not args_error and not isinstance(parsed, dict):
-                args_error = "工具参数必须是 JSON 对象"
-            if not args_error:
-                args = parsed
-        elif not isinstance(raw_args, str):
-            args_error = "工具参数必须是 JSON 字符串"
+        """执行单个工具调用：审批 → 执行 → 备份 → 状态 → 落库。"""
+        parsed = parse_tool_call(call)
+        tid, name = parsed.id, parsed.name
+        args, args_error = parsed.args, parsed.error
+        if tool_budget is None:
+            tool_budget = ToolOutputBudget.from_budget_tokens(0)
 
         tool = get_tool(name)
         preview = preview_tool_call(name, args)
         await emit({"type": "tool_start", "id": tid, "name": name, "input": args, "preview": preview})
 
-        async def finish(result: dict, status: str, undoable: bool = False) -> None:
-            update = {"type": "tool_update", "id": tid, "name": name,
-                      "status": status, "result": result, "undoable": undoable}
-            await emit(update)
-            limited = _tool_result_limited(json.dumps(result, ensure_ascii=False), self.settings)
-            messages.append({"role": "tool", "tool_call_id": tid, "content": limited})
-            await self.store.add_message(
-                session_id, "tool", limited,
-                {"tool_call_id": tid, "name": name, "status": status},
-            )
-
-        # 参数坏了就**不能执行**。旧实现 json.JSONDecodeError 时回退 {}，然后
+        # 参数坏了就**不能执行**。旧实现 JSONDecodeError 时回退 {}，然后
         # 继续调工具——对 write_file 是覆盖成空内容，对 run_shell 可能执行空命令。
         if args_error:
-            await finish({"error": args_error, "error_code": "invalid_arguments"}, "failed")
+            await self._finish_tool(
+                session_id=session_id, tid=tid, name=name, messages=messages, emit=emit,
+                result={"error": args_error, "error_code": "invalid_arguments"},
+                status="failed", undoable=False, tool_budget=tool_budget,
+            )
             return
 
         # 连续相同调用（同工具 + 同参数）超过阈值：不再执行，给模型一条明确的
@@ -993,7 +1151,11 @@ class Agent:
         if guard is not None:
             blocked = guard.note_tool(name, args)
             if blocked:
-                await finish({"error": blocked, "error_code": "repeat_tool_call"}, "failed")
+                await self._finish_tool(
+                    session_id=session_id, tid=tid, name=name, messages=messages, emit=emit,
+                    result={"error": blocked, "error_code": "repeat_tool_call"},
+                    status="failed", undoable=False, tool_budget=tool_budget,
+                )
                 return
 
         decision = await self._decide_tool(
@@ -1002,23 +1164,29 @@ class Agent:
 
         if decision != "allow":
             if decision == "timeout":
-                # 显式 dict 标注：与 else 分支 call_tool 的返回值统一为 dict[Any, Any]，
-                # 避免 mypy 把 result 推断成 dict[str, str] 导致 pop 默认值/联合类型误报
                 result: dict = {"denied": "审批超时，已自动拒绝"}
             else:
                 result = {"denied": "用户拒绝了该操作"}
-            await finish(result, "denied")
+            await self._finish_tool(
+                session_id=session_id, tid=tid, name=name, messages=messages, emit=emit,
+                result=result, status="denied", undoable=False, tool_budget=tool_budget,
+            )
             return
 
         _t0 = time.perf_counter()
         result = await call_tool(name, args, retries=retries)
-        _m.record_tool(name, time.perf_counter() - _t0, not (result.get("error") or result.get("error_code")))
+        duration = time.perf_counter() - _t0
+        _m.record_tool(name, duration, not (result.get("error") or result.get("error_code")))
         # 危险文件操作的备份凭证：剥离出来登记，不进工具结果
         undoable = await self._record_checkpoint(session_id, tid, name, result.pop("_ckpt", None))
         # 状态判定：不能用 `"error" in result`（file 名可含 error 字样），
         # 也不能用 `denied and X or Y`（空字符串 denied 导致逻辑错乱）
         status = "failed" if result.get("error") or result.get("error_code") else "completed"
-        await finish(result, status, undoable)
+        await self._finish_tool(
+            session_id=session_id, tid=tid, name=name, messages=messages, emit=emit,
+            result=result, status=status, undoable=undoable, tool_budget=tool_budget,
+            duration_ms=duration * 1000,
+        )
 
     # ---------- 会话自动命名 ----------
     async def title_for(self, message: str) -> str:

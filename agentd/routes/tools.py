@@ -11,7 +11,8 @@ def build_router(deps: ApiDeps) -> APIRouter:
 
     @router.get("/tools")
     async def tools():
-        from ..tools import all_tools
+        from ..tools import all_tools, schema_stats
+        stats = schema_stats()
 
         return {
             "tools": [
@@ -22,10 +23,15 @@ def build_router(deps: ApiDeps) -> APIRouter:
                     "summary": t.summary,
                     "timeout": t.timeout,
                     "group": t.group,
+                    "parallel_safe": t.parallel_safe,
                 }
                 for t in all_tools()
             ],
             "count": len(all_tools()),
+            "schema_chars": stats["schema_chars"],
+            "approx_schema_tokens": stats["approx_schema_tokens"],
+            "parallel_safe": stats["parallel_safe"],
+            "groups": stats["groups"],
         }
 
     @router.get("/mcp")

@@ -7,9 +7,11 @@ LLM 通过 OpenAI 兼容的 function calling 拿到结构化定义，
 from __future__ import annotations
 
 import asyncio
+import copy
+import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 Handler = Callable[..., Awaitable[dict]]
 
@@ -25,6 +27,16 @@ class Tool:
     timeout: int = 120         # 单次执行超时（秒）
     group: str = "other"       # 工具分组：phone/files/system/voice/mcp
 
+    @property
+    def parallel_safe(self) -> bool:
+        """能否与其他只读工具并发执行。
+
+        只认「本地内建 + safe + 非 agent 组」：agent 组包含 subagent/todo_write，
+        前者会再开 LLM 调用，后者虽然 risk=safe 但会改任务状态；MCP 工具最低
+        risk=write，永远不会进入并发池。
+        """
+        return self.risk == "safe" and self.group not in ("agent", "voice")
+
 
 _REGISTRY: dict[str, Tool] = {}
 
@@ -39,6 +51,53 @@ def get_tool(name: str) -> Tool | None:
 
 def all_tools() -> list[Tool]:
     return list(_REGISTRY.values())
+
+
+def schema_stats() -> dict:
+    """工具清单的容量快照：分组、schema 体积、可并发数量。
+
+    给 /api/tools 和上下文预算共用。schema 是每次请求都要发给模型的固定成本，
+    以前只能靠肉眼感觉「工具很多」，这里给出可比较的数字。
+    """
+    tools = all_tools()
+    schema_json = json.dumps(schemas(), ensure_ascii=False, separators=(",", ":"))
+    groups: dict[str, int] = {}
+    for t in tools:
+        groups[t.group] = groups.get(t.group, 0) + 1
+    return {
+        "count": len(tools),
+        "schema_chars": len(schema_json),
+        "approx_schema_tokens": len(schema_json) // 4,
+        "parallel_safe": sum(1 for t in tools if t.parallel_safe),
+        "groups": groups,
+    }
+
+
+def _strict_schema(node: Any) -> None:
+    """递归给 object/array item 补 additionalProperties:false。
+
+    旧实现只处理 properties 第一层的 object，todo_write.todos[].status 这类
+    嵌套结构在 schema 里没有 strict 标记；模型多塞字段时 pydantic 也只是
+    忽略，schema 与实际校验不一致。
+    """
+    if isinstance(node, list):
+        for item in node:
+            _strict_schema(item)
+        return
+    if not isinstance(node, dict):
+        return
+    if node.get("type") == "object":
+        # 运行时 pydantic 对嵌套对象也是 extra=forbid；schema 必须一致，
+        # 不能保留 MCP 对端声明的 additionalProperties:true 造成“声明宽松、
+        # 实际拒绝”的错位。
+        node["additionalProperties"] = False
+    props = node.get("properties")
+    if isinstance(props, dict):
+        for sub in props.values():
+            _strict_schema(sub)
+    for key in ("items", "anyOf", "oneOf", "allOf"):
+        if key in node:
+            _strict_schema(node[key])
 
 
 def schemas(only: set[str] | None = None, exclude: set[str] | None = None) -> list[dict]:
@@ -57,13 +116,10 @@ def schemas(only: set[str] | None = None, exclude: set[str] | None = None) -> li
             continue
         if exclude and t.name in exclude:
             continue
-        params = dict(t.parameters or {})
-        # object 级别严格：禁止未知属性（LLM 幻觉参数在此层拦截）
-        params["additionalProperties"] = False
-        # properties 下每个子对象也禁止（嵌套 object 场景）
-        for prop in (params.get("properties") or {}).values():
-            if isinstance(prop, dict) and prop.get("type") == "object":
-                prop["additionalProperties"] = False
+        # deepcopy：schema 会在下面补齐 strict 标记；如果只做浅拷贝，嵌套对象
+        # 会直接改到注册表里的原始 parameters，第二次调用得到的是被污染的定义。
+        params = copy.deepcopy(t.parameters or {})
+        _strict_schema(params)
         out.append({
             "type": "function",
             "function": {
@@ -137,8 +193,45 @@ _TYPE_MAP = {
 _model_cache: dict[str, Any] = {}
 
 
+def _schema_type(spec: dict, name: str, depth: int = 0) -> Any:
+    """把 JSON Schema 片段转成 pydantic 可用的类型（含嵌套 object/array/enum）。"""
+    if not isinstance(spec, dict) or depth > 3:
+        return Any
+    enum = spec.get("enum")
+    if isinstance(enum, list) and enum:
+        return Literal[tuple(enum)]
+    typ = str(spec.get("type", "string"))
+    if typ == "object":
+        return _nested_model(spec, name, depth + 1)
+    if typ == "array":
+        item = _schema_type(spec.get("items") or {"type": "string"}, name + "Item", depth + 1)
+        return list[item]  # type: ignore[valid-type]  # 运行时动态类型
+    return _TYPE_MAP.get(typ, str)
+
+
+def _nested_model(spec: dict, name: str, depth: int) -> Any:
+    """构造嵌套 object 的 pydantic 模型（extra=forbid，必填字段按 schema）。"""
+    from pydantic import ConfigDict, Field, create_model
+
+    props = spec.get("properties") or {}
+    required = set(spec.get("required") or [])
+    fields: dict[str, Any] = {}
+    for key, sub in props.items():
+        t = _schema_type(sub if isinstance(sub, dict) else {}, f"{name}_{key}", depth)
+        desc = str((sub or {}).get("description", "")) if isinstance(sub, dict) else ""
+        if key in required:
+            fields[key] = (t, Field(..., description=desc))
+        else:
+            fields[key] = (t | None, Field(default=None, description=desc))
+    return create_model(
+        f"{name}Model",
+        __config__=ConfigDict(extra="forbid"),
+        **fields,
+    )
+
+
 def _build_model(tool: Tool):
-    """由 JSON Schema 构造 pydantic 模型：类型强制、必填校验、未知字段忽略。"""
+    """由 JSON Schema 构造 pydantic 模型：类型强制、必填校验、未知字段拒绝。"""
     if tool.name in _model_cache:
         return _model_cache[tool.name]
     from pydantic import ConfigDict, Field, create_model
@@ -148,7 +241,8 @@ def _build_model(tool: Tool):
     required = set(params.get("required", []) or [])
     fields: dict[str, Any] = {}
     for key, spec in props.items():
-        t = _TYPE_MAP.get(str(spec.get("type", "string")), str)
+        spec = spec if isinstance(spec, dict) else {}
+        t = _schema_type(spec, f"{tool.name}_{key}")
         desc = str(spec.get("description", ""))
         if key in required:
             fields[key] = (t, Field(..., description=desc))
@@ -156,7 +250,7 @@ def _build_model(tool: Tool):
             fields[key] = (t | None, Field(default=None, description=desc))
     model = create_model(
         f"{tool.name}Args",
-        __config__=ConfigDict(extra="ignore"),
+        __config__=ConfigDict(extra="forbid"),
         **fields,
     )
     _model_cache[tool.name] = model
@@ -176,15 +270,25 @@ def coerce_args(tool: Tool, args: dict) -> tuple[dict, str]:
     于是 set_wifi(enabled="false") 里字符串非空 → 真值 → **反而把 WiFi 打开**；
     vibrate("500") 则直接 TypeError。校验和强转结果必须一起用。
     """
-    if not (tool.parameters or {}).get("properties"):
+    props = (tool.parameters or {}).get("properties") or {}
+    if not props:
+        # schema 声明 additionalProperties:false，无参数工具却收到字段时也要拒绝，
+        # 否则模型幻觉参数会被静默丢弃，执行结果与模型自述不一致。
+        if args:
+            return args, f"该工具不接受参数：{', '.join(sorted(str(k) for k in args))}"[:200]
         return args, ""
     try:
         cleaned = _build_model(tool).model_validate(args)
+        values = cleaned.model_dump(exclude_none=True)
+        for key, value in values.items():
+            enum = (props.get(key) or {}).get("enum")
+            if enum and value not in enum:
+                return args, f"{key} 必须是 {enum} 之一，收到 {value!r}"[:200]
         # exclude_none：模型用 null 表示"用默认值"，透传 None 会覆盖 handler 默认参数
         # （如 list_dir(path=None) → Path(None) 抛 TypeError）
-        return cleaned.model_dump(exclude_none=True), ""
+        return values, ""
     except Exception as e:  # noqa: BLE001
-        return args, str(e).split("\n")[0][:200]
+        return args, " ".join(str(e).split())[:200]
 
 
 # 导入子模块完成注册（必须在 _REGISTRY 定义之后）

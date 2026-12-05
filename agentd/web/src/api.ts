@@ -181,6 +181,7 @@ export interface ToolInfo {
   summary: string;
   timeout: number;
   group: string;
+  parallel_safe?: boolean;
 }
 
 /** 任务清单条目（todo_write 工具维护，随 SSE todo 事件刷新）。 */
@@ -201,7 +202,7 @@ export type ChatEvent =
   | { type: "session"; session_id: string }
   | { type: "text"; text: string }
   | { type: "thinking"; text: string }
-  | { type: "tool_start"; id: string; name: string; input: unknown; preview?: string }
+  | { type: "tool_start"; id: string; name: string; input: unknown; preview?: string; parallel?: boolean }
   | { type: "approval"; id: string; name: string; summary: string; risk: string; preview?: string }
   | {
       type: "tool_update";
@@ -210,6 +211,10 @@ export type ChatEvent =
       status: "completed" | "failed" | "denied";
       result: Record<string, unknown>;
       undoable?: boolean;
+      truncated?: boolean;
+      output_chars?: number;
+      parallel?: boolean;
+      duration_ms?: number;
     }
   | { type: "queued"; message: string }
   // 任务清单更新（todo_write）：整表覆盖

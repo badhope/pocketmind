@@ -2,7 +2,7 @@
 
 > 这份文档回答一个问题：PocketMind 的 Agent 除了「会聊天、会调工具」之外，
 > 运行时该有的基础件是否齐全。对应代码在 `agentd/agent.py`、`agentd/harness.py`
-> 与 `agentd/tools/`，回归套件是 `smoke/p40_harness_test.py`、`smoke/p45_harness_budget_test.py` 与 `smoke/p46_run_context_test.py`。
+> 与 `agentd/tools/`（工具运行时见 `docs/TOOL-LAYER.md`），回归套件是 `smoke/p40_harness_test.py`、`smoke/p45_harness_budget_test.py`、`smoke/p46_run_context_test.py`、`smoke/p47_tool_runtime_test.py`、`smoke/p48_tool_parallel_test.py` 与 `smoke/p49_tool_context_test.py`。
 
 ## 1. 基线矩阵（26 项）
 
@@ -11,9 +11,10 @@
 | 模型接入 / 流式 / usage | 已有 | `agent.py:_stream`、`litellm_client.py` | OpenAI 兼容直连、LiteLLM、mock 三条路；reasoning 与 usage 单独透出 |
 | 模型超时 / 重试 / 故障转移 | 已有 | `agent.py:_llm`、`litellm_client.py:chat` | 直连 SDK `timeout=180`、`max_retries=2`；LiteLLM 按 fallback 列表换模型 |
 | System 组装 / 偏好 / 档案 / 技能 | 已有 | `agent.py:_build_system_prefix` | 固定前缀利于提示缓存；记忆/技能失败只降级单项 |
-| 工具注册 / JSON Schema / 参数强转 | 已有 | `tools/__init__.py` | pydantic 强转，`additionalProperties:false`，未知工具不静默执行 |
+| 工具注册 / JSON Schema / 参数强转 | 已有 | `tools/__init__.py` | pydantic 强转，递归 `additionalProperties:false`，未知工具不静默执行 |
 | 工具超时 / 只读重试 / 结构化结果 | 已有 | `tools/__init__.py:call_tool` | 只有 `safe` 工具重试；写/危险操作绝不重试 |
-| 工具结果硬顶 | 已有 | `agent.py:_tool_result_limited`、`tools/shell.py` | 单条结果按预算 15% 截断并加头尾摘要；硬顶 60000 字符；shell 单独限长 |
+| 工具结果硬顶 | 已有 + **1.9.15 扩展** | `agent.py:_finish_tool`、`tools/runtime.py` | 单条 15%、硬顶 60000 字符；一轮累计 45%（8K–240K），保留首尾 |
+| **工具运行时协议** | **1.9.15 新增** | `tools/runtime.py`、`agent.py:_run_tool_batch` | 围栏/对象参数解析；只读整批并发（≤4）；结果按调用顺序回填；schema 先占上下文预算 |
 | 审批边界 | 已有 | `approval.py`、`agent.py:_decide_tool` | risk×mode、全局黑名单、fail-closed、危险工具「始终允许」降级 |
 | 审批等待超时 | 已有 | `approval.py`、`main.py:_approval_timeout` | 默认 120 秒无响应自动拒绝，宁可不做也不静默放行 |
 | ReAct / Plan / 最大链长 | 已有 | `agent.py:_loop` | Plan 不执行工具；链长可配 |

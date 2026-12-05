@@ -36,6 +36,17 @@ def tool_fingerprint(name: str, args: dict) -> str:
     return hashlib.sha1(raw.encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
+def estimate_tools(tools: list[dict] | None) -> int:
+    """工具 schema 的 token 估算（与消息共用 CHARS_PER_TOKEN 口径）。
+
+    tools 是每次请求的独立参数，不属于 messages；此前预算只卡消息，32K 模型
+    的 7K 多字符工具定义 + 24K 消息预算会一起超过窗口。
+    """
+    if not tools:
+        return 0
+    return len(canonical_json(tools)) // CHARS_PER_TOKEN
+
+
 def estimate_tokens(messages: list[dict]) -> int:
     """粗估消息 token 数：正文 + tool_calls 参数 + 每条消息固定开销。
 
