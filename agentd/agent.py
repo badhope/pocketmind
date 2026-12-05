@@ -23,6 +23,15 @@ from .mem0_memory import Mem0Memory
 from .memory import Store
 from .mock_llm import MockLLM
 from .model_catalog import effective_context_budget, is_reasoning_model, resolve_model_profile
+from .reasoning import (
+    NONE,
+    attach,
+    delta_details,
+    from_meta,
+    merge_blocks,
+    protocol_for,
+    reasoning_meta,
+)
 from .tools import call_tool, get_tool, schemas
 from .tools import ctx as tool_ctx
 from .tools.runtime import ToolOutputBudget, parse_tool_call
@@ -71,6 +80,11 @@ def _estimate_tokens(messages: list[dict]) -> int:
     total = 0
     for m in messages:
         total += len(str(m.get("content") or ""))
+        # 思考内容重新回传时也是输入 token；只算正文会低估 DeepSeek V4 /
+        # Anthropic 工具续轮的上下文占用。
+        total += len(str(m.get("reasoning_content") or ""))
+        if m.get("thinking_blocks"):
+            total += len(str(m["thinking_blocks"]))
     return total // CHARS_PER_TOKEN
 
 
@@ -206,6 +220,10 @@ class Agent:
         self._pending_mem0_tasks: set = set()  # 保留引用，防 GC 回收进行中任务
         # 最近一次流式调用的 token 用量（由 _stream 填写；端点不回报时保持 0）
         self._last_usage: dict = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        # 最近一次流式响应的完整思考内容；_stream 每次调用重置并累积。
+        # 作为 side-channel 与 _last_usage 并列，避免改动 _stream 的三元组契约。
+        self._last_reasoning: str = ""
+        self._last_reasoning_details: list[dict] = []
         # 本轮（一次 chat 调用）的累计用量：多轮 tool loop 逐轮累加，结束时随 done 下发
         self._turn_usage: dict = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
@@ -254,6 +272,7 @@ class Agent:
         budget_tokens: int,
         auto_compress: bool,
         compress_threshold: float,
+        reasoning_protocol: str = NONE,
     ) -> list[dict]:
         """恢复历史消息，并在需要时先滚动归档，再转成 LLM 消息格式。
 
@@ -297,6 +316,10 @@ class Agent:
         for m in history:
             msg: dict = {"role": m["role"], "content": m["content"] or ""}
             meta = m.get("meta") or {}
+            if m["role"] == "assistant":
+                # 只在当前模型协议要求时回传（DeepSeek V4 工具轮 / Anthropic blocks）；
+                # 其余模型只把 reasoning 留在 meta 里给历史 UI 用，不塞进请求。
+                msg.update(from_meta(meta, reasoning_protocol))
             if m["role"] == "assistant" and meta.get("tool_calls"):
                 msg["tool_calls"] = [
                     {
@@ -475,6 +498,14 @@ class Agent:
                 pass
             self._summarizer_obj = None
 
+    def _observe_reasoning(self, delta, reasoning: str | None) -> None:
+        """累积完整思考文本与带签名的 thinking blocks（供下一次请求回传）。"""
+        if reasoning:
+            self._last_reasoning += reasoning
+        blocks = delta_details(delta)
+        if blocks:
+            self._last_reasoning_details = merge_blocks(self._last_reasoning_details, blocks)
+
     async def _stream(self, messages: list[dict], tools: list[dict] | None):
         """统一流式接口：产出 (content, reasoning, tool_calls_delta)。
 
@@ -485,6 +516,8 @@ class Agent:
         usage；拿不到时保持 0）。主循环据此把 token 用量透给前端与 /api/metrics。
         """
         self._last_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        self._last_reasoning = ""
+        self._last_reasoning_details = []
         # ── Mock 模式（离线自测） ──
         if self.mock:
             # mock 不消耗真实 token，但格式必须与真链路一致：前端与测试都靠它判断
@@ -495,6 +528,7 @@ class Agent:
                 d = chunk.choices[0].delta
                 if d.content:
                     completion_est += max(1, len(d.content) // CHARS_PER_TOKEN)
+                self._observe_reasoning(d, d.reasoning_content)
                 yield d.content, d.reasoning_content, d.tool_calls
             self._last_usage = {
                 "prompt_tokens": prompt_est,
@@ -521,6 +555,7 @@ class Agent:
                 if delta is None:
                     continue
                 reasoning = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
+                self._observe_reasoning(delta, reasoning)
                 yield delta.content, reasoning, delta.tool_calls
             return
 
@@ -564,7 +599,23 @@ class Agent:
             if delta is None:
                 continue
             reasoning = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
+            self._observe_reasoning(delta, reasoning)
             yield delta.content, reasoning, delta.tool_calls
+
+    def _use_litellm(self) -> bool:
+        try:
+            fn = getattr(self.settings, "use_litellm", None)
+            return bool(fn()) if callable(fn) else False
+        except Exception:  # noqa: BLE001 —— 测试替身/配置异常时按未启用处理
+            return False
+
+    def _reasoning_mode(self) -> str:
+        """读取 llm.reasoning_context（auto/on/off，坏值回 auto）。"""
+        try:
+            llm = self.settings.llm() if hasattr(self.settings, "llm") else self.settings.get().get("llm", {})
+        except Exception:  # noqa: BLE001 —— 配置读取失败不阻塞
+            llm = {}
+        return str((llm or {}).get("reasoning_context") or "auto")
 
     def _is_reasoning_model(self) -> bool:
         """思考模型启发式识别——精确匹配，避免误报。
@@ -600,6 +651,10 @@ class Agent:
         # 按全额加载，最后 fit_context 只能丢工具结果来还债。
         schema_tokens = estimate_tools(tools)
         message_budget = max(0, budget_tokens - schema_tokens) if budget_tokens > 0 else 0
+        reasoning_protocol = protocol_for(
+            profile, bool(tools), self._reasoning_mode(),
+            litellm=self._use_litellm(),
+        )
         auto_compress = limits["auto_compress"]
         compress_threshold = limits["compress_threshold"]
 
@@ -614,6 +669,7 @@ class Agent:
             budget_tokens=message_budget,
             auto_compress=auto_compress,
             compress_threshold=compress_threshold,
+            reasoning_protocol=reasoning_protocol,
         ))
         messages.append({"role": "user", "content": message})
         await self.store.add_message(session_id, "user", message)
@@ -668,6 +724,10 @@ class Agent:
             max_tokens=int(limits["max_turn_tokens"]),
         )
         max_llm_seconds = float(limits["max_llm_seconds"])
+        reasoning_protocol = protocol_for(
+            limits["model_profile"], bool(tools), self._reasoning_mode(),
+            litellm=self._use_litellm(),
+        )
         budget_tokens = int(limits["budget_tokens"])
         schema_tokens = estimate_tools(tools)
         # 工具 schema 不是 messages，但同样占模型窗口；预算必须一起扣。
@@ -719,7 +779,9 @@ class Agent:
             # Plan 模式：首轮输出后即停止，不执行任何工具
             if self.settings.agent_mode() == "plan":
                 await self._finish_plan(
-                    session_id=session_id, content=content_acc, tool_calls=tool_calls, emit=emit
+                    session_id=session_id, content=content_acc, tool_calls=tool_calls, emit=emit,
+                    reasoning=self._last_reasoning,
+                    reasoning_blocks=self._last_reasoning_details,
                 )
                 return
 
@@ -728,6 +790,8 @@ class Agent:
                 await self._finish_turn(
                     session_id=session_id, content=content_acc,
                     messages=messages, emit=emit, mem_cfg=mem_cfg,
+                    reasoning=self._last_reasoning,
+                    reasoning_blocks=self._last_reasoning_details,
                 )
                 return
 
@@ -742,13 +806,15 @@ class Agent:
                 }
                 for i, tc in sorted(tool_calls.items())
             ]
-            messages.append({"role": "assistant", "content": content_acc or None,
-                             "tool_calls": calls_list})
-            await self.store.add_message(
-                session_id, "assistant", content_acc,
-                {"tool_calls": [{"id": c["id"], "name": c["function"]["name"],
-                                 "args": c["function"]["arguments"][:500]} for c in calls_list]},
-            )
+            assistant_msg: dict = {"role": "assistant", "content": content_acc or None,
+                                   "tool_calls": calls_list}
+            attach(assistant_msg, self._last_reasoning,
+                   self._last_reasoning_details, reasoning_protocol)
+            messages.append(assistant_msg)
+            tool_meta = {"tool_calls": [{"id": c["id"], "name": c["function"]["name"],
+                                         "args": c["function"]["arguments"][:500]} for c in calls_list]}
+            tool_meta.update(reasoning_meta(self._last_reasoning, self._last_reasoning_details))
+            await self.store.add_message(session_id, "assistant", content_acc, tool_meta)
 
             if guard.token_exceeded():
                 await emit({
@@ -823,6 +889,8 @@ class Agent:
         content: str,
         tool_calls: dict[int, dict],
         emit: Emit,
+        reasoning: str = "",
+        reasoning_blocks: list[dict] | None = None,
     ) -> None:
         """Plan 模式收尾：把「计划文本 + 打算调用的工具」交给用户，不执行任何工具。
 
@@ -839,20 +907,25 @@ class Agent:
             plan_text = (f"{plan_text}\n\n计划调用工具：\n{calls_desc}" if plan_text
                          else f"计划调用工具：\n{calls_desc}")
         # 计划本身作为一条 assistant 消息落库（不含 tool_calls，因为并未执行）
-        await self.store.add_message(session_id, "assistant", plan_text or "（无具体计划内容）")
+        plan_meta = reasoning_meta(reasoning, reasoning_blocks)
+        await self.store.add_message(
+            session_id, "assistant", plan_text or "（无具体计划内容）", plan_meta or None
+        )
         await emit({"type": "plan", "plan": plan_text, "tool_calls": planned})
         await emit({"type": "done", "stop_reason": "plan", "usage": self.usage_payload()})
 
     async def _finish_turn(self, *, session_id: str, content: str, messages: list[dict],
-                           emit: Emit, mem_cfg: dict) -> None:
+                           emit: Emit, mem_cfg: dict,
+                           reasoning: str = "", reasoning_blocks: list[dict] | None = None) -> None:
         """一轮结束（模型没有再要工具）：落库、更新摘要、异步抽 Mem0、发 done。"""
         text = content.strip()
         # usage 一并落进 meta：刷新页面后历史消息仍能显示这次花了多少 token，
         # 否则 replay 只有正文，用量信息只活在这一屏。
         usage = self.usage_payload()
+        meta: dict = {"usage": usage} if usage.get("total_tokens") else {}
+        meta.update(reasoning_meta(reasoning, reasoning_blocks))
         await self.store.add_message(
-            session_id, "assistant", text,
-            {"usage": usage} if usage.get("total_tokens") else None,
+            session_id, "assistant", text, meta or None,
         )
         # 滚动更新记忆摘要（后续对话开头注入）。失败只降级，不影响主流程。
         try:

@@ -15,6 +15,7 @@
 | 工具超时 / 只读重试 / 结构化结果 | 已有 | `tools/__init__.py:call_tool` | 只有 `safe` 工具重试；写/危险操作绝不重试 |
 | 工具结果硬顶 | 已有 + **1.9.15 扩展** | `agent.py:_finish_tool`、`tools/runtime.py` | 单条 15%、硬顶 60000 字符；一轮累计 45%（8K–240K），保留首尾 |
 | **工具运行时协议** | **1.9.15 新增** | `tools/runtime.py`、`agent.py:_run_tool_batch` | 围栏/对象参数解析；只读整批并发（≤4）；结果按调用顺序回填；schema 先占上下文预算 |
+| **思考上下文** | **1.9.16 新增** | `reasoning.py`、`agent.py`、`subagent.py` | 捕获 reasoning / thinking_blocks → 落 assistant meta → 历史恢复；按厂商协议只对 DeepSeek V4 工具轮 / Anthropic+LiteLLM 回传 |
 | 审批边界 | 已有 | `approval.py`、`agent.py:_decide_tool` | risk×mode、全局黑名单、fail-closed、危险工具「始终允许」降级 |
 | 审批等待超时 | 已有 | `approval.py`、`main.py:_approval_timeout` | 默认 120 秒无响应自动拒绝，宁可不做也不静默放行 |
 | ReAct / Plan / 最大链长 | 已有 | `agent.py:_loop` | Plan 不执行工具；链长可配 |

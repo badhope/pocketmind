@@ -34,7 +34,7 @@ from .profile_memory import ProfileMemory
 from .run_context import RunContext
 from .skills import SkillRegistry
 
-VERSION = "1.9.15"
+VERSION = "1.9.16"
 APP_NAME = "口袋智灵"
 
 # 导出格式版本（/api/export 的 format_version 字段）。

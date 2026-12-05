@@ -117,6 +117,12 @@ export function restore(msgs: StoredMessage[]): Msg[] {
       // usage 落库在 meta 里：刷新后历史消息仍显示 token 用量
       const u = m.meta?.usage as Msg["usage"] | undefined;
       if (u && typeof u === "object") msg.usage = u;
+      // 思考内容随 assistant 消息落库（meta.reasoning）；刷新后放回 ThinkingBlock，
+      // 顺序与实时流一致：先思考、再正文、最后工具卡。默认保持折叠。
+      const reasoning = m.meta?.reasoning;
+      if (typeof reasoning === "string" && reasoning.trim()) {
+        msg.parts.push({ type: "thinking", text: reasoning });
+      }
       if (m.content.trim()) msg.parts.push({ type: "text", text: m.content });
       const tcs = (m.meta?.tool_calls as Array<{ id: string; name: string; args: string }> | undefined) ?? [];
       for (const tc of tcs) {

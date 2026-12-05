@@ -593,6 +593,27 @@ export function SettingsPanel({
               }
             />
             <p className="hint">低 = 更稳定听话，高 = 更有创意</p>
+          </div>
+          <div className="field">
+            <label>思考内容回传</label>
+            <select
+              value={form.llm.reasoning_context ?? "auto"}
+              onChange={(e) =>
+                setForm((f) =>
+                  f
+                    ? { ...f, llm: { ...f.llm, reasoning_context: e.target.value as "auto" | "on" | "off" } }
+                    : f
+                )
+              }
+            >
+              <option value="auto">自动（按厂商协议）</option>
+              <option value="on">强制回传（自建中转）</option>
+              <option value="off">只保存，不回传</option>
+            </select>
+            <p className="hint">
+              思考内容始终会保存并在历史里显示；“回传”只影响下一次模型请求。
+              自动模式仅对 DeepSeek V4 工具轮和 Anthropic+LiteLLM 生效。
+            </p>
             <div className="llm-test-row">
               <button className="btn sm" onClick={() => void testConnection()} disabled={testing}>
                 {testing ? "测试中…" : "测试连接"}

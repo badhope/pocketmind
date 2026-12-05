@@ -2,7 +2,7 @@
 // 为什么放这里：e2e 里 mock 工具几毫秒就结束、不触发耗时显示，
 // 由纯函数单测确定性地覆盖计时与格式化分支。
 import { describe, expect, it, vi } from "vitest";
-import { applyEvent } from "./partReducer";
+import { applyEvent, restore } from "./partReducer";
 import type { Msg } from "../types";
 
 const emptyMsg = (): Msg => ({ id: "a1", role: "assistant", parts: [], done: false });
@@ -86,5 +86,38 @@ describe("工具耗时（tool_start → tool_update）", () => {
     expect(tool?.status).toBe("denied");
     expect(tool?.ms).toBeUndefined();
     now.mockRestore();
+  });
+});
+
+
+describe("历史恢复思考内容（meta.reasoning）", () => {
+  it("assistant 正文前恢复 ThinkingBlock，刷新后仍可见", () => {
+    const out = restore([
+      { id: 1, role: "assistant", content: "答案", meta: { reasoning: "先想步骤" }, created_at: 1 } as never,
+    ]);
+    expect(out).toHaveLength(1);
+    expect(out[0].parts[0]).toEqual({ type: "thinking", text: "先想步骤" });
+    expect(out[0].parts[1]).toEqual({ type: "text", text: "答案" });
+  });
+
+  it("工具轮：思考 → 正文 → 工具卡，空 reasoning 不产生空块", () => {
+    const out = restore([
+      {
+        id: 2,
+        role: "assistant",
+        content: "",
+        meta: {
+          reasoning: "查一下",
+          tool_calls: [{ id: "c1", name: "read_file", args: '{"path":"a"}' }],
+        },
+        created_at: 2,
+      } as never,
+      { id: 3, role: "tool", content: '{"ok":true}', meta: { tool_call_id: "c1", status: "completed" }, created_at: 3 } as never,
+      { id: 4, role: "assistant", content: "好了", meta: { reasoning: "  " }, created_at: 4 } as never,
+    ]);
+    expect(out[0].parts[0]).toEqual({ type: "thinking", text: "查一下" });
+    expect(out[0].parts[1].type).toBe("tool");
+    // 第二条 assistant 的 reasoning 只有空白，不应产生空 ThinkingBlock
+    expect(out[1].parts).toEqual([{ type: "text", text: "好了" }]);
   });
 });

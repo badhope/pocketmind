@@ -57,6 +57,11 @@ def estimate_tokens(messages: list[dict]) -> int:
     for m in messages:
         total += 4
         total += len(str(m.get("content") or ""))
+        # reasoning 回传也是输入：DeepSeek V4 工具续轮可能带上整段思考，
+        # 只算正文会让 fit_context 低估到触发 400 的长度。
+        total += len(str(m.get("reasoning_content") or ""))
+        if m.get("thinking_blocks"):
+            total += len(str(m["thinking_blocks"]))
         tcs = m.get("tool_calls") or []
         if tcs:
             total += len(canonical_json(tcs))

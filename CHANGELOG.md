@@ -9,6 +9,33 @@ Release mechanics are documented in [docs/VERSIONING.md](docs/VERSIONING.md).
 > Entries from 1.2.1 onward are written in English. Entries for 1.2.0 and earlier
 > are preserved verbatim in their original language as a historical record.
 
+## [1.9.16] - 2026-12-05
+
+### Added
+
+- **Reasoning context** (`agentd/reasoning.py`): streamed `reasoning_content`
+  and signed `thinking_blocks` are captured into a side channel, persisted in
+  assistant message `meta`, restored in history, and replayed only when the
+  provider protocol requires it.
+- **Per-provider replay policy**: DeepSeek V4 with tools replays
+  `reasoning_content` (missing it returns 400); legacy R1/reasoner and requests
+  without tools never replay it. Anthropic replays `thinking_blocks` through
+  LiteLLM; plain OpenAI-compatible endpoints receive no reasoning field.
+  `llm.reasoning_context` = `auto` / `on` / `off` overrides the policy and is
+  exposed in Settings.
+- **History UI**: refreshed assistant messages restore a collapsed
+  `ThinkingBlock` before text/tool parts, so reasoning is no longer lost after
+  reload. Subagents replay reasoning in their own tool loop.
+- **Budget accounting**: reasoning and thinking blocks now count toward
+  `estimate_tokens`, preventing replay from silently exceeding the context
+  window.
+
+### Tests
+
+- `smoke/p50_reasoning_context_test.py`: 30 checks.
+- Frontend `partReducer` restore cases: thinking order and empty-reasoning suppression.
+- Backend gate: 66 / 66.
+
 ## [1.9.15] - 2026-12-05
 
 ### Added

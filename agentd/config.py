@@ -86,6 +86,9 @@ DEFAULTS: dict[str, Any] = {
         "model": "",
         "temperature": 0.3,
         "max_tokens": 4096,
+        # auto = 仅 DeepSeek V4 工具轮 / Anthropic+LiteLLM 回传思考；
+        # on = 强制回传 reasoning_content（给自建中转等）；off = 从不回传。
+        "reasoning_context": "auto",
     },
     # auto = 全放行（不推荐） | approve = 写操作与危险操作需确认（推荐） | chat = 纯聊天（不调用工具）
     "permission_mode": "approve",
@@ -298,6 +301,13 @@ class LLMSettings(BaseModel):
     model: str = ""
     temperature: float = 0.3
     max_tokens: int = 4096
+    reasoning_context: str = "auto"
+
+    @field_validator("reasoning_context", mode="before")
+    @classmethod
+    def _normalize_reasoning_context(cls, v):
+        v = str(v or "auto").strip().lower()
+        return v if v in ("auto", "on", "off") else "auto"
 
     @field_validator("temperature", mode="before")
     @classmethod

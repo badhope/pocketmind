@@ -18,6 +18,9 @@ from __future__ import annotations
 import asyncio
 import json
 
+from .model_catalog import resolve_model_profile
+from .reasoning import attach, protocol_for
+
 MAX_SUB_ITERS = 8
 MAX_RESULT_CHARS = 4000
 
@@ -67,6 +70,11 @@ async def run_subagent(
         if t.name != "subagent" and (allow_danger or t.name not in SUBAGENT_BLOCKED)
     }
     tools = schemas(only=allowed)
+    reasoning_protocol = protocol_for(
+        resolve_model_profile(agent.settings.get()),
+        bool(tools), agent._reasoning_mode(),
+        litellm=agent._use_litellm(),
+    )
 
     messages: list[dict] = [
         {
@@ -117,20 +125,22 @@ async def run_subagent(
         if not tool_calls:
             break
 
-        messages.append(
-            {
-                "role": "assistant",
-                "content": content_acc or None,
-                "tool_calls": [
-                    {
-                        "id": tc["id"] or f"sub_{i}",
-                        "type": "function",
-                        "function": {"name": tc["name"], "arguments": tc["args"] or "{}"},
-                    }
-                    for i, tc in sorted(tool_calls.items())
-                ],
-            }
-        )
+        assistant_msg: dict = {
+            "role": "assistant",
+            "content": content_acc or None,
+            "tool_calls": [
+                {
+                    "id": tc["id"] or f"sub_{i}",
+                    "type": "function",
+                    "function": {"name": tc["name"], "arguments": tc["args"] or "{}"},
+                }
+                for i, tc in sorted(tool_calls.items())
+            ],
+        }
+        # 子代理同样可能用 DeepSeek V4 + tools：漏掉 reasoning_content 会 400。
+        attach(assistant_msg, agent._last_reasoning,
+               agent._last_reasoning_details, reasoning_protocol)
+        messages.append(assistant_msg)
 
         for i, tc in sorted(tool_calls.items()):
             name = tc["name"]

@@ -91,6 +91,8 @@ export interface LlmSettings {
   model: string;
   temperature: number;
   max_tokens: number;
+  /** auto = 按厂商协议；on = 强制回传 thinking；off = 仅存历史不回传 */
+  reasoning_context?: "auto" | "on" | "off";
 }
 
 export interface AppSettings {
