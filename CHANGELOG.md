@@ -9,6 +9,20 @@ Release mechanics are documented in [docs/VERSIONING.md](docs/VERSIONING.md).
 > Entries from 1.2.1 onward are written in English. Entries for 1.2.0 and earlier
 > are preserved verbatim in their original language as a historical record.
 
+## [1.9.9] - 2026-12-05
+
+### Changed
+
+- **Security module**: `check_same_origin`, bearer verification and WebSocket
+  handshake auth moved from `create_app()` closures into `agentd/security.py`.
+  HTTP routers and the PTY WebSocket now share one constant-time comparison and
+  one origin check; a non-ASCII token cannot turn into a 500 on either path.
+- **OpenAPI security scheme**: the token dependency now uses FastAPI
+  `HTTPBearer`, so generated docs and clients see `HTTPBearer` instead of an
+  undocumented header. `auto_error=False` preserves local no-token mode.
+- `main.py` shrinks to about 790 lines; all route paths and auth boundaries stay
+  unchanged.
+
 ## [1.9.8] - 2026-12-05
 
 ### Changed

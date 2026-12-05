@@ -248,6 +248,8 @@ async def test_api_route_auth():
             exposed.append(path)
     check("没有漏挂 check_token 的 HTTP API", not exposed, str(exposed))
     check("受保护 HTTP API 数量完整", protected >= 45, str(protected))
+    scheme = _app.openapi().get("components", {}).get("securitySchemes", {}).get("HTTPBearer", {})
+    check("OpenAPI 暴露 Bearer 鉴权方案", scheme.get("scheme") == "bearer", str(scheme))
 
 
 async def test_approval_scope():

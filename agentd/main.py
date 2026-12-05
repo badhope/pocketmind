@@ -23,7 +23,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, cast
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, WebSocket
+from fastapi import APIRouter, Depends, FastAPI, WebSocket
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -37,7 +37,7 @@ from .profile_memory import ProfileMemory
 from .skills import SkillRegistry
 from .tools import Tool, register
 
-VERSION = "1.9.8"
+VERSION = "1.9.9"
 APP_NAME = "口袋智灵"
 
 # 导出格式版本（/api/export 的 format_version 字段）。
@@ -523,73 +523,10 @@ def create_app() -> FastAPI:
     from .telemetry import setup_telemetry
     setup_telemetry(app, service_name=APP_NAME, version=VERSION)
 
-    # ---------- CSRF / 跨站防护 ----------
-    def check_same_origin(request: Request) -> None:
-        """拦掉浏览器发起的跨站请求（**对所有方法**生效，不只是写方法）。
+    # ---------- 鉴权（HTTP / WebSocket 共用同一套实现） ----------
+    from .security import make_check_token, require_websocket
 
-        为什么需要：本机模式下（无令牌）没有任何鉴权，而一部分写端点没有请求体 ——
-        无 body 的 POST 属于 CORS simple request，**不触发预检**，
-        于是手机浏览器打开任意恶意网页就能静默 POST /api/memory/reset
-        （清空全部记忆）或 /api/recipes/<id>/apply（创建并启用定时任务）。
-        非浏览器客户端（curl / 安卓 App / 测试脚本）不带 Origin，照常放行。
-
-        为什么 GET 也校验：当前 GET 端点都是只读，跨站 GET 读不到响应内容
-        （无 CORS 头）暂无实害；但同源判定对所有方法统一，未来新增带副作用的
-        GET 端点时防线不会漏边。GET 只读端点被误拒的概率极低（同源的 GET
-        浏览器会带 Origin，主机匹配即放行）。
-        """
-        origin = request.headers.get("origin")
-        if not origin:
-            return  # 非浏览器来源（curl / 安卓 App / 测试脚本都不带 Origin）
-        # 有 Origin = 浏览器发起：只接受「同主机」的来源。
-        # 判定只比主机名，不比端口：本机可能通过 127.0.0.1 / localhost 的
-        # 任意端口（如旧版文档页）访问，这些都是同一台设备，安全上等价。
-        # Host 头解析用中括号切分而非 split(":")：IPv6 写作 [::1]:port，
-        # split 会把 [::1] 错切成 "["（::1 启动时合法浏览器请求被误拒）
-        host = request.headers.get("host", "").lower()
-        if host.startswith("["):
-            host = host[1 : host.find("]")] if "]" in host else ""
-        else:
-            host = host.split(":")[0]
-        if not host:
-            raise HTTPException(status_code=403, detail="跨站请求被拒绝")
-        try:
-            from urllib.parse import urlparse
-
-            origin_host = (urlparse(origin).hostname or "").lower()
-        except ValueError:
-            origin_host = ""
-        # localhost / 127.0.0.1 / ::1 视为同一台设备
-        # 注意：urlparse("http://[::1]").hostname 返回的是裸 "::1"（不带中括号），
-        # 所以集合里放 "::1" 而不是 "[::1]"（带括号的写法永远匹配不上）
-        loopback = {"localhost", "127.0.0.1", "::1"}
-        same = origin_host == host or (origin_host in loopback and host in loopback)
-        if not same:
-            raise HTTPException(status_code=403, detail="跨站请求被拒绝")
-
-    # ---------- 鉴权（局域网开启后强制） ----------
-    def check_token(request: Request) -> None:
-        check_same_origin(request)
-        import hmac
-
-        s = settings_mgr.get()
-        token = str(s.get("server", {}).get("token", ""))
-        if not token:
-            return
-        auth = request.headers.get("authorization", "")
-        if not auth.startswith("Bearer "):
-            raise HTTPException(status_code=401, detail="需要访问令牌")
-        given = auth[len("Bearer ") :].strip()
-        # 必须先编码成 bytes 再比较：hmac.compare_digest 对含非 ASCII 的 str 会抛
-        # TypeError（"comparing strings with non-ASCII characters is not supported"），
-        # 那会让每个带 Authorization 的请求变成 500 —— 用户填过中文令牌后连设置页都打不开，
-        # 且无法自行改回。字节比较对任意 UTF-8 输入都安全，且保持常量时间语义。
-        try:
-            same = hmac.compare_digest(given.encode("utf-8"), token.encode("utf-8"))
-        except (UnicodeError, TypeError):
-            same = False
-        if not same:
-            raise HTTPException(status_code=401, detail="需要访问令牌")
+    check_token = make_check_token(settings_mgr)
 
     # ---------- 路由分组 ----------
     from .routes import chat, data, jobs, memory, sessions, settings, system, tools
@@ -640,23 +577,8 @@ def create_app() -> FastAPI:
     @app.websocket("/api/workspace/term")
     async def workspace_term(websocket: WebSocket):
         """PTY 终端：WebSocket 鉴权 + 同源校验，然后交给 workspace.serve_terminal。"""
-        try:
-            check_same_origin(websocket)  # type: ignore[arg-type]  # WebSocket 也有 headers
-        except HTTPException:
-            await websocket.close(code=1008, reason="跨站请求被拒绝")
+        if not await require_websocket(websocket, settings_mgr):
             return
-        import hmac
-
-        token = str(settings_mgr.get().get("server", {}).get("token", ""))
-        if token:
-            given = str(websocket.query_params.get("token", ""))
-            try:
-                same = hmac.compare_digest(given.encode("utf-8"), token.encode("utf-8"))
-            except (UnicodeError, TypeError):
-                same = False
-            if not same:
-                await websocket.close(code=1008, reason="需要访问令牌")
-                return
         await serve_terminal(websocket, str(websocket.query_params.get("cwd", ".")))
 
     # ---------- 静态前端 ----------
