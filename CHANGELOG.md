@@ -9,6 +9,23 @@ Release mechanics are documented in [docs/VERSIONING.md](docs/VERSIONING.md).
 > Entries from 1.2.1 onward are written in English. Entries for 1.2.0 and earlier
 > are preserved verbatim in their original language as a historical record.
 
+## [1.9.7] - 2026-12-05
+
+### Changed
+
+- **Route registration**: all HTTP API endpoints now share one `/api` prefix and
+  one protected router. `check_token` and the same-origin guard are attached once
+  at router level instead of repeated on 45 decorators; `/api/health` stays public
+  and the workspace sub-router inherits the same protection.
+- **Store readiness guards**: `_need_store()` and `_session_store()` replace the
+  repeated `store is None` plus `get_session` checks across route handlers.
+  `GET /api/sessions` keeps its pre-init empty-list behavior.
+
+### Added
+
+- **Route auth regression test**: the security suite now asserts every HTTP
+  `/api/*` route except `/api/health` carries `check_token`.
+
 ## [1.9.6] - 2026-12-05
 
 ### Changed

@@ -229,6 +229,27 @@ async def test_memory_search_auth():
         check("memory/search 带 check_token 依赖", "check_token" in names, str(names))
 
 
+async def test_api_route_auth():
+    print("== 安全-7: 除健康检查外所有 HTTP API 路由统一鉴权 ==")
+    from agentd.main import app as _app
+
+    exposed, protected = [], 0
+    for r in _app.routes:
+        path = getattr(r, "path", "")
+        if not path.startswith("/api/") or path == "/api/health":
+            continue
+        # WebSocket 在握手阶段用 query token 单独校验，不适用 HTTP 依赖。
+        if type(r).__name__ == "APIWebSocketRoute":
+            continue
+        names = [getattr(d.dependency, "__name__", "") for d in getattr(r, "dependencies", [])]
+        if "check_token" in names:
+            protected += 1
+        else:
+            exposed.append(path)
+    check("没有漏挂 check_token 的 HTTP API", not exposed, str(exposed))
+    check("受保护 HTTP API 数量完整", protected >= 45, str(protected))
+
+
 async def test_approval_scope():
     print("== 安全-6: auto 模式黑名单与危险工具始终允许 ==")
     from types import SimpleNamespace
@@ -282,6 +303,7 @@ async def test_approval_scope():
 async def main():
     await test_path_traversal()
     await test_memory_search_auth()
+    await test_api_route_auth()
     await test_fts_injection()
     await test_ssrf_scheme()
     await test_chat_mode_no_tool_exec()

@@ -23,7 +23,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, cast
 
-from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, WebSocket
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
@@ -50,7 +50,7 @@ def _sse_event(ev: dict) -> ServerSentEvent:
     return ServerSentEvent(data=json.dumps(ev, ensure_ascii=False), sep="\n")
 
 
-VERSION = "1.9.6"
+VERSION = "1.9.7"
 APP_NAME = "口袋智灵"
 
 # 导出格式版本（/api/export 的 format_version 字段）。
@@ -611,8 +611,26 @@ def create_app() -> FastAPI:
         if not same:
             raise HTTPException(status_code=401, detail="需要访问令牌")
 
-    # ---------- API ----------
-    @app.get("/api/health")
+    # ---------- 路由分组 ----------
+    # 公开端点（健康检查）与受保护端点各自一个 Router：
+    # token / 同源校验只在 protected_api 上挂一次，路由本身不再重复写依赖。
+    public_api = APIRouter(prefix="/api")
+    protected_api = APIRouter(prefix="/api", dependencies=[Depends(check_token)])
+
+    def _need_store() -> Store:
+        """路由里的统一就绪检查；store 由 lifespan 注入，未就绪时明确 503。"""
+        if store is None:
+            raise HTTPException(503, "服务未就绪")
+        return store
+
+    async def _session_store(sid: str) -> Store:
+        """取会话所属 Store；会话不存在统一 404，避免每个路由重复两次判断。"""
+        st = _need_store()
+        if await st.get_session(sid) is None:
+            raise HTTPException(404, "会话不存在")
+        return st
+
+    @public_api.get("/health")
     async def health():
         """Deep health：探活 DB 连通性 + LLM 配置 + Mem0 状态。
 
@@ -664,10 +682,9 @@ def create_app() -> FastAPI:
 
         return health_info
 
-    @app.post("/api/chat", dependencies=[Depends(check_token)])
+    @protected_api.post("/chat")
     async def chat(payload: dict, request: Request):
-        if store is None:
-            raise HTTPException(503, "服务未就绪")
+        st = _need_store()
         message = payload.get("message")
         if not isinstance(message, str) or not message.strip():
             raise HTTPException(400, "消息不能为空")
@@ -676,8 +693,8 @@ def create_app() -> FastAPI:
 
         session_id = payload.get("session_id")
         if not isinstance(session_id, str) or not session_id.strip():
-            session_id = await store.create_session()
-        elif await store.get_session(session_id) is None:
+            session_id = await st.create_session()
+        elif await st.get_session(session_id) is None:
             raise HTTPException(404, "会话不存在")
 
         # 同一会话进行中：消息入队，当前轮结束后由 run_agent → agent.chat 统一落库执行
@@ -734,12 +751,12 @@ def create_app() -> FastAPI:
             },
         )
 
-    @app.post("/api/stop", dependencies=[Depends(check_token)])
+    @protected_api.post("/stop")
     async def stop(payload: dict):
         session_id = payload.get("session_id", "")
         return {"ok": cancel_run(session_id)}
 
-    @app.post("/api/approval", dependencies=[Depends(check_token)])
+    @protected_api.post("/approval")
     async def approval_endpoint(payload: dict):
         session_id = payload.get("session_id", "")
         tool_call_id = payload.get("tool_call_id", "")
@@ -754,7 +771,7 @@ def create_app() -> FastAPI:
             raise HTTPException(404, "该审批已过期或不存在")
         return {"ok": True, "rules": approval.list_rules()}
 
-    @app.get("/api/approvals/pending", dependencies=[Depends(check_token)])
+    @protected_api.get("/approvals/pending")
     async def approvals_pending():
         """当前未决审批（含定时任务/后台触发的）。
 
@@ -764,12 +781,12 @@ def create_app() -> FastAPI:
         """
         return {"pending": approval.pending()}
 
-    @app.get("/api/approvals/audit", dependencies=[Depends(check_token)])
+    @protected_api.get("/approvals/audit")
     async def approvals_audit(limit: int = 50):
         """最近审批结论（旧→新）。与原生 runtime 的 /api/approvals/audit 同形。"""
         return {"audit": approval.audit(max(1, min(limit, 200)))}
 
-    @app.get("/api/approvals", dependencies=[Depends(check_token)])
+    @protected_api.get("/approvals")
     async def approvals_list():
         """当前审批权限名单（全局白名单 / 全局黑名单 / 会话白名单）。
 
@@ -778,7 +795,7 @@ def create_app() -> FastAPI:
         """
         return approval.list_rules()
 
-    @app.delete("/api/approvals", dependencies=[Depends(check_token)])
+    @protected_api.delete("/approvals")
     async def approvals_clear(scope: str = "deny", tool: str = ""):
         """清除名单：scope=deny（黑名单）/ global（全局白名单）/ session:<sid>。"""
         if scope == "deny":
@@ -791,7 +808,7 @@ def create_app() -> FastAPI:
             raise HTTPException(400, "scope 必须是 deny / global / session:<sid>")
         return {"ok": True, "rules": approval.list_rules()}
 
-    @app.post("/api/undo", dependencies=[Depends(check_token)])
+    @protected_api.post("/undo")
     async def undo_endpoint(payload: dict):
         """撤销一次已完成的文件类操作（写文件/删文件前已自动备份）。"""
         session_id = payload.get("session_id", "")
@@ -803,7 +820,7 @@ def create_app() -> FastAPI:
         async with _checkpoint_session() as cs:
             return await undo(cs, session_id, tool_call_id)
 
-    @app.put("/api/sessions/{sid}", dependencies=[Depends(check_token)])
+    @protected_api.put("/sessions/{sid}")
     async def rename_session(sid: str, payload: dict):
         """重命名 / 置顶：两个字段都可单独提交（前端各用一个按钮，不必互相覆盖）。"""
         has_title = "title" in payload
@@ -822,36 +839,33 @@ def create_app() -> FastAPI:
             await store.set_pinned(sid, bool(payload.get("pinned")))
         return {"ok": True, "title": title, "pinned": bool(payload.get("pinned", False))}
 
-    @app.get("/api/sessions/search", dependencies=[Depends(check_token)])
+    @protected_api.get("/sessions/search")
     async def search_messages(q: str = "", limit: int = 20):
         """跨会话搜索消息正文（会话抽屉搜索框升级：标题 + 正文都能搜）。"""
-        if store is None:
-            raise HTTPException(503)
+        st = _need_store()
         query = (q or "").strip()
         if not query:
             return {"query": "", "items": []}
-        items = await store.search_messages(query, limit=limit)
+        items = await st.search_messages(query, limit=limit)
         return {"query": query, "count": len(items), "items": items}
 
-    @app.get("/api/sessions", dependencies=[Depends(check_token)])
+    @protected_api.get("/sessions")
     async def list_sessions():
         if store is None:
             return []
         return await store.list_sessions()
 
-    @app.post("/api/sessions", dependencies=[Depends(check_token)])
+    @protected_api.post("/sessions")
     async def create_session():
-        if store is None:
-            raise HTTPException(503)
-        sid = await store.create_session()
+        st = _need_store()
+        sid = await st.create_session()
         return {"session_id": sid, "title": "新会话"}
 
-    @app.delete("/api/sessions/{sid}", dependencies=[Depends(check_token)])
+    @protected_api.delete("/sessions/{sid}")
     async def delete_session(sid: str):
-        if store is None:
-            raise HTTPException(503)
+        st = _need_store()
         cancel_run(sid)
-        ok = await store.delete_session(sid)
+        ok = await st.delete_session(sid)
         if ok:
             approval.forget(sid)  # 清理该会话的"始终允许"记忆与未决审批
             async with _checkpoint_session() as cs:
@@ -860,78 +874,63 @@ def create_app() -> FastAPI:
             scheduler_svc.delete_by_session(sid)
         return {"ok": ok}
 
-    @app.get("/api/sessions/{sid}/messages", dependencies=[Depends(check_token)])
+    @protected_api.get("/sessions/{sid}/messages")
     async def session_messages(sid: str):
-        if store is None:
-            raise HTTPException(503)
-        if await store.get_session(sid) is None:
-            raise HTTPException(404, "会话不存在")
-        return await store.get_messages(sid)
+        st = await _session_store(sid)
+        return await st.get_messages(sid)
 
-    @app.delete("/api/sessions/{sid}/messages/{mid}", dependencies=[Depends(check_token)])
+    @protected_api.delete("/sessions/{sid}/messages/{mid}")
     async def truncate_messages(sid: str, mid: int):
         """从 mid 起截断该会话历史（编辑重发 / 重新生成共用）。
 
         语义上等价于「把对话回退到这条消息之前」：该条及其后续全部删除，
         保证 user/assistant/tool 配对完整（删单条会留下孤立 tool 响应）。
         """
-        if store is None:
-            raise HTTPException(503)
-        if await store.get_session(sid) is None:
-            raise HTTPException(404, "会话不存在")
+        st = await _session_store(sid)
         # 正在跑的时候截断会把在途轮次写回已删区间，先停掉
         cancel_run(sid)
-        removed = await store.delete_messages_from(sid, mid)
+        removed = await st.delete_messages_from(sid, mid)
         return {"ok": True, "removed": removed}
 
-    @app.get("/api/sessions/{sid}/todos", dependencies=[Depends(check_token)])
+    @protected_api.get("/sessions/{sid}/todos")
     async def session_todos(sid: str):
         """当前会话的任务清单（todo_write 维护；刷新页面后前端据此恢复面板）。"""
-        if store is None:
-            raise HTTPException(503)
-        if await store.get_session(sid) is None:
-            raise HTTPException(404, "会话不存在")
-        return {"todos": await store.get_todos(sid)}
+        st = await _session_store(sid)
+        return {"todos": await st.get_todos(sid)}
 
-    @app.delete("/api/sessions/{sid}/todos", dependencies=[Depends(check_token)])
+    @protected_api.delete("/sessions/{sid}/todos")
     async def session_todos_clear(sid: str):
         """清空当前会话的任务清单（前端"清空"按钮；与 todo_clear 工具同一后端方法）。
 
         为什么必须有这个端点：前端清掉面板后刷新页面会重新拉一次清单，
         没有服务端同步，已清空的清单会"复活"。
         """
-        if store is None:
-            raise HTTPException(503)
-        if await store.get_session(sid) is None:
-            raise HTTPException(404, "会话不存在")
-        await store.clear_todos(sid)
+        st = await _session_store(sid)
+        await st.clear_todos(sid)
         return {"ok": True}
 
-    @app.post("/api/sessions/{sid}/compact", dependencies=[Depends(check_token)])
+    @protected_api.post("/sessions/{sid}/compact")
     async def session_compact(sid: str, payload: dict | None = None):
         """手动压缩：把较早的历史归档成摘要，保留最近若干条原文。
 
         与自动分页同一套机制（archive_messages → memory(kind=archive)），
         区别只是由用户显式触发；LLM 不可用时退化为占位摘要（不报错）。
         """
-        if store is None:
-            raise HTTPException(503)
-        if await store.get_session(sid) is None:
-            raise HTTPException(404, "会话不存在")
+        st = await _session_store(sid)
         keep = 10
         if isinstance(payload, dict):
             try:
                 keep = max(2, min(200, int(payload.get("keep", 10))))
             except (TypeError, ValueError):
                 keep = 10
-        history = await store.get_messages(sid, limit=1000)
+        history = await st.get_messages(sid, limit=1000)
         if len(history) <= keep:
             return {"ok": False, "reason": f"消息只有 {len(history)} 条，无需压缩"}
         old_msgs, kept = history[:-keep], history[-keep:]
         # 摘要器：mock 下为 None（降级为占位摘要），真实模式走直连端点
         helper = Agent(store, settings_mgr, mock=MOCK, mem0=None)
         try:
-            summary = await store.archive_messages(
+            summary = await st.archive_messages(
                 sid, old_msgs, settings_mgr.memory_cfg(), llm_client=helper._summarizer()
             )
         finally:
@@ -940,11 +939,11 @@ def create_app() -> FastAPI:
                 "summary": summary}
 
     # ---------- P1：定时任务 API ----------
-    @app.get("/api/jobs", dependencies=[Depends(check_token)])
+    @protected_api.get("/jobs")
     async def jobs_list():
         return {"jobs": scheduler_svc.list()}
 
-    @app.post("/api/jobs", dependencies=[Depends(check_token)])
+    @protected_api.post("/jobs")
     async def jobs_create(payload: dict):
         from .routes import validate_job_payload
         norm = validate_job_payload(payload)
@@ -956,7 +955,7 @@ def create_app() -> FastAPI:
             raise HTTPException(400, f"表达式无法解析：{e}") from None
         return job
 
-    @app.put("/api/jobs/{jid}", dependencies=[Depends(check_token)])
+    @protected_api.put("/jobs/{jid}")
     async def jobs_update(jid: str, payload: dict):
         """更新定时任务。
 
@@ -987,11 +986,11 @@ def create_app() -> FastAPI:
             raise HTTPException(404, "任务不存在")
         return job
 
-    @app.delete("/api/jobs/{jid}", dependencies=[Depends(check_token)])
+    @protected_api.delete("/jobs/{jid}")
     async def jobs_delete(jid: str):
         return {"ok": scheduler_svc.delete(jid)}
 
-    @app.post("/api/jobs/{jid}/run", dependencies=[Depends(check_token)])
+    @protected_api.post("/jobs/{jid}/run")
     async def jobs_run_now(jid: str):
         """立即执行一次（调试定时/条件任务时不必等到下一个触发点）。
 
@@ -1012,7 +1011,7 @@ def create_app() -> FastAPI:
                 return j
         return None
 
-    @app.get("/api/recipes", dependencies=[Depends(check_token)])
+    @protected_api.get("/recipes")
     async def recipes_list():
         out = []
         for r in RECIPES:
@@ -1022,7 +1021,7 @@ def create_app() -> FastAPI:
             )
         return {"recipes": out}
 
-    @app.post("/api/recipes/{recipe_id}/apply", dependencies=[Depends(check_token)])
+    @protected_api.post("/recipes/{recipe_id}/apply")
     async def recipes_apply(recipe_id: str):
         rec = next((r for r in RECIPES if r.get("id") == recipe_id), None)
         if rec is None:
@@ -1055,7 +1054,7 @@ def create_app() -> FastAPI:
             raise HTTPException(500, "配方实例化失败")
         return job
 
-    @app.get("/api/providers", dependencies=[Depends(check_token)])
+    @protected_api.get("/providers")
     async def providers():
         # 如果开了 LiteLLM：动态补充「liteLLM 统一网关」选项
         if settings_mgr.use_litellm():
@@ -1069,7 +1068,7 @@ def create_app() -> FastAPI:
             }
         return {"providers": PRESETS}
 
-    @app.post("/api/llm/test", dependencies=[Depends(check_token)])
+    @protected_api.post("/llm/test")
     async def llm_test():
         """测试 LLM 连接：用当前配置发一个最小请求，返回 ok 或错误信息（用于设置面板「测试连接」）。"""
         llm = settings_mgr.llm()
@@ -1102,7 +1101,7 @@ def create_app() -> FastAPI:
                 except Exception:
                     pass
 
-    @app.get("/api/diagnostics", dependencies=[Depends(check_token)])
+    @protected_api.get("/diagnostics")
     async def diagnostics_endpoint():
         """环境自检：Python / 数据目录 / 磁盘 / 端口 / 外网 / termux-api / 模型 / 可选依赖。
 
@@ -1123,7 +1122,7 @@ def create_app() -> FastAPI:
             settings_mgr.path.parent,
         )
 
-    @app.get("/api/metrics", dependencies=[Depends(check_token)])
+    @protected_api.get("/metrics")
     async def metrics_endpoint():
         """Prometheus 文本格式指标。供 scrape，也方便 curl 直接看。
 
@@ -1136,7 +1135,7 @@ def create_app() -> FastAPI:
 
         return PlainTextResponse(_m.render_prometheus(), media_type="text/plain; version=0.0.4")
 
-    @app.get("/api/stats", dependencies=[Depends(check_token)])
+    @protected_api.get("/stats")
     async def stats():
         """运行统计：请求 / 工具 / LLM 调用的真实计数器 + 可选能力状态。
 
@@ -1159,7 +1158,7 @@ def create_app() -> FastAPI:
         }
 
     # ---------- Mem0 记忆管理 ----------
-    @app.get("/api/memory/profile", dependencies=[Depends(check_token)])
+    @protected_api.get("/memory/profile")
     async def profile_get():
         """读取结构化长期记忆（USER.md / FACT.md），并可查看最近日志行数。"""
         if profile is None:
@@ -1172,7 +1171,7 @@ def create_app() -> FastAPI:
         return {"enabled": True, "user": data["user"], "facts": data["facts"],
                 "journal_lines": journal_lines}
 
-    @app.put("/api/memory/profile", dependencies=[Depends(check_token)])
+    @protected_api.put("/memory/profile")
     async def profile_put(payload: dict):
         """编辑结构化长期记忆。user=覆盖画像；facts=整体替换事实清单；fact=追加一条事实。"""
         if profile is None:
@@ -1196,32 +1195,30 @@ def create_app() -> FastAPI:
         data = profile.load()
         return {"ok": True, "user": data["user"], "facts": data["facts"]}
 
-    @app.get("/api/kb", dependencies=[Depends(check_token)])
+    @protected_api.get("/kb")
     async def kb_list_endpoint():
         """知识库条目列表（标题与长度；正文用 kb_search 工具检索）。"""
-        if store is None:
-            raise HTTPException(503)
-        items = await store.kb_list()
+        st = _need_store()
+        items = await st.kb_list()
         return {"items": [{"id": i["id"], "title": i["title"], "chars": len(i["content"]),
                            "created_at": i["created_at"]} for i in items]}
 
-    @app.delete("/api/kb/{kid}", dependencies=[Depends(check_token)])
+    @protected_api.delete("/kb/{kid}")
     async def kb_delete_endpoint(kid: int):
-        if store is None:
-            raise HTTPException(503)
-        ok = await store.kb_delete(int(kid))
+        st = _need_store()
+        ok = await st.kb_delete(int(kid))
         if not ok:
             raise HTTPException(404, "条目不存在")
         return {"ok": True, "id": kid}
 
-    @app.get("/api/skills", dependencies=[Depends(check_token)])
+    @protected_api.get("/skills")
     async def skills_list():
         """已安装的技能（$AGENT_HOME/skills/<name>/SKILL.md）。"""
         if skills is None:
             return {"skills": []}
         return {"skills": skills.list_skills(), "dir": str(skills.dir)}
 
-    @app.get("/api/memory", dependencies=[Depends(check_token)])
+    @protected_api.get("/memory")
     async def memory_list():
         """列出全部长期记忆（管理页面用）。"""
         if mem0 is None or not mem0.enabled():
@@ -1229,7 +1226,7 @@ def create_app() -> FastAPI:
         items = await mem0.aget_all()
         return {"enabled": True, "memories": items, "status": mem0.status()}
 
-    @app.get("/api/memory/search", dependencies=[Depends(check_token)])
+    @protected_api.get("/memory/search")
     async def memory_search(q: str = "", limit: int = 10):
         """语义搜索记忆（前端调试用）。"""
         if mem0 is None or not mem0.enabled():
@@ -1237,7 +1234,7 @@ def create_app() -> FastAPI:
         items = await mem0.asearch(q, limit=limit)
         return {"enabled": True, "results": items}
 
-    @app.delete("/api/memory/{memory_id}", dependencies=[Depends(check_token)])
+    @protected_api.delete("/memory/{memory_id}")
     async def memory_delete(memory_id: str):
         """删除指定记忆。"""
         if mem0 is None or not mem0.enabled():
@@ -1245,7 +1242,7 @@ def create_app() -> FastAPI:
         ok = await mem0.adelete(memory_id)
         return {"ok": ok, "id": memory_id}
 
-    @app.post("/api/memory/reset", dependencies=[Depends(check_token)])
+    @protected_api.post("/memory/reset")
     async def memory_reset():
         """清除所有记忆（危险操作）。"""
         if mem0 is None or not mem0.enabled():
@@ -1253,7 +1250,7 @@ def create_app() -> FastAPI:
         ok = await mem0.areset()
         return {"ok": ok}
 
-    @app.get("/api/tools", dependencies=[Depends(check_token)])
+    @protected_api.get("/tools")
     async def tools():
         from .tools import all_tools
 
@@ -1272,7 +1269,7 @@ def create_app() -> FastAPI:
             "count": len(all_tools()),
         }
 
-    @app.get("/api/mcp", dependencies=[Depends(check_token)])
+    @protected_api.get("/mcp")
     async def mcp_status():
         cfg = settings_mgr.get().get("server", {}).get("mcp", []) or []
         client_cfg = settings_mgr.mcp_client_cfg().get("servers", []) or []
@@ -1285,7 +1282,7 @@ def create_app() -> FastAPI:
                 })
         return {"configured": cfg, "mcp_client": client_cfg, "connected": connected}
 
-    @app.get("/api/export", dependencies=[Depends(check_token)])
+    @protected_api.get("/export")
     async def export_all():
         """导出全部数据（会话 + 消息 + 摘要归档 + 档案记忆 + 任务清单 + 知识库 + 定时任务）。
 
@@ -1361,7 +1358,7 @@ def create_app() -> FastAPI:
                 logging.getLogger(__name__).warning("导出定时任务失败: %s", e)
         return out
 
-    @app.post("/api/import", dependencies=[Depends(check_token)])
+    @protected_api.post("/import")
     async def import_all(payload: dict):
         """从 /api/export 的备份文件恢复数据（换机 / 重装 / 误删）。
 
@@ -1369,8 +1366,7 @@ def create_app() -> FastAPI:
         导入前先校验形状：一个随便的 JSON 打进来不能把库写坏；校验失败 400，
         并且什么都不写（不是「导入一半」）。
         """
-        if store is None:
-            raise HTTPException(503, "服务未就绪")
+        st = _need_store()
         if not isinstance(payload, dict):
             raise HTTPException(400, "备份文件必须是 JSON 对象")
         # 格式版本校验：在读任何数据之前先确认「这份备份我认识」。
@@ -1392,7 +1388,7 @@ def create_app() -> FastAPI:
         if len(sessions) > 500:
             raise HTTPException(400, "单次最多导入 500 个会话，请拆分备份文件")
         try:
-            stats = await store.import_bundle(payload)
+            stats = await st.import_bundle(payload)
         except Exception as e:  # noqa: BLE001 —— 解析/写入失败统一 400，不把半截状态留给用户
             raise HTTPException(400, f"导入失败：{type(e).__name__}: {e}") from None
 
@@ -1440,13 +1436,13 @@ def create_app() -> FastAPI:
         stats["jobs"] = restored_jobs
         return {"ok": True, "imported": stats}
 
-    @app.get("/api/settings", dependencies=[Depends(check_token)])
+    @protected_api.get("/settings")
     async def get_settings():
         # api_key / server.token / tg_token 统一打码（见 _masked_settings）
         from .routes import masked_settings
         return masked_settings(settings_mgr.get())
 
-    @app.put("/api/settings", dependencies=[Depends(check_token)])
+    @protected_api.put("/settings")
     async def put_settings(payload: dict):
         llm = payload.get("llm")
         if isinstance(llm, dict):
@@ -1497,7 +1493,9 @@ def create_app() -> FastAPI:
     from .routes.workspace import router as workspace_router
     from .routes.workspace import serve_terminal
 
-    app.include_router(workspace_router, prefix="/api/workspace", dependencies=[Depends(check_token)])
+    protected_api.include_router(workspace_router, prefix="/workspace")
+    app.include_router(public_api)
+    app.include_router(protected_api)
 
     @app.websocket("/api/workspace/term")
     async def workspace_term(websocket: WebSocket):

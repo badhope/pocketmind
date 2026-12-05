@@ -388,7 +388,7 @@ async def main():
     del_todos = [m for m, p in routes if p == "/api/sessions/{sid}/todos" and "DELETE" in m]
     check("B10 DELETE /api/sessions/{sid}/todos 已注册", bool(del_todos))
     src10 = _ins.getsource(_main_mod)
-    check("B10 清空走 store.clear_todos 落库", "store.clear_todos(sid)" in src10)
+    check("B10 清空走 clear_todos 落库", ".clear_todos(sid)" in src10)
 
     print(f"\n结果: {len(passed)} 通过 / {len(failed)} 失败")
     sys.exit(1 if failed else 0)
