@@ -50,7 +50,7 @@ def _sse_event(ev: dict) -> ServerSentEvent:
     return ServerSentEvent(data=json.dumps(ev, ensure_ascii=False), sep="\n")
 
 
-VERSION = "1.9.5"
+VERSION = "1.9.6"
 APP_NAME = "口袋智灵"
 
 # 导出格式版本（/api/export 的 format_version 字段）。
@@ -88,6 +88,30 @@ def _approval_always_path() -> Path | None:
         return settings_mgr.path.parent / "approval_always.json"
     except Exception:
         return None
+
+
+def _drop_masked(target: dict, key: str, real: Any) -> None:
+    """GET 返回的是打码占位；前端原样回传时剔除，避免覆盖真实密钥。"""
+    value = target.get(key)
+    if isinstance(value, str) and (not value.strip() or value == mask_key(str(real or ""))):
+        target.pop(key, None)
+
+
+@asynccontextmanager
+async def _checkpoint_session():
+    """优先复用进程内 checkpoint 连接；未注入时退回一次性连接并保证关闭。"""
+    from .checkpoints import CheckpointStore, get_shared
+
+    cs = get_shared()
+    if cs is not None:
+        yield cs
+        return
+    cs = CheckpointStore(settings_mgr.path.parent / "checkpoints.db")
+    await cs.start()
+    try:
+        yield cs
+    finally:
+        await cs.close()
 
 
 approval = ApprovalCenter(timeout_cb=_approval_timeout, persist_path=_approval_always_path())
@@ -774,18 +798,10 @@ def create_app() -> FastAPI:
         tool_call_id = payload.get("tool_call_id", "")
         if not (session_id and tool_call_id):
             raise HTTPException(400, "需要 session_id 与 tool_call_id")
-        from .checkpoints import CheckpointStore, get_shared, undo
+        from .checkpoints import undo
 
-        cs = get_shared()
-        if cs is not None:
+        async with _checkpoint_session() as cs:
             return await undo(cs, session_id, tool_call_id)
-        # 共享连接未注入（极少见）：退回一次性连接
-        cs = CheckpointStore(settings_mgr.path.parent / "checkpoints.db")
-        await cs.start()
-        try:
-            return await undo(cs, session_id, tool_call_id)
-        finally:
-            await cs.close()
 
     @app.put("/api/sessions/{sid}", dependencies=[Depends(check_token)])
     async def rename_session(sid: str, payload: dict):
@@ -838,19 +854,8 @@ def create_app() -> FastAPI:
         ok = await store.delete_session(sid)
         if ok:
             approval.forget(sid)  # 清理该会话的"始终允许"记忆与未决审批
-            from .checkpoints import CheckpointStore, get_shared
-
-            cs = get_shared()
-            owns = False
-            if cs is None:
-                cs = CheckpointStore(settings_mgr.path.parent / "checkpoints.db")
-                await cs.start()
-                owns = True
-            try:
+            async with _checkpoint_session() as cs:
                 await cs.delete_session(sid)
-            finally:
-                if owns:
-                    await cs.close()
             # 级联清理该会话下的定时任务（内存调度 + 持久化库）
             scheduler_svc.delete_by_session(sid)
         return {"ok": ok}
@@ -1445,46 +1450,22 @@ def create_app() -> FastAPI:
     async def put_settings(payload: dict):
         llm = payload.get("llm")
         if isinstance(llm, dict):
-            # api_key 打码占位符：前端回传的是 GET 时打码后的值（或空串），
-            # 原样写回会污染真实 key，因此剔除——仅当用户输入了「新的、非占位」的 key 才写入。
-            masked = mask_key(settings_mgr.llm().get("api_key", ""))
-            key = llm.get("api_key")
-            if isinstance(key, str) and (not key.strip() or key == masked):
-                llm.pop("api_key", None)
+            _drop_masked(llm, "api_key", settings_mgr.llm().get("api_key", ""))
         server = payload.get("server")
-        if isinstance(server, dict) and isinstance(server.get("mcp"), list):
-            # mcp 条目清洗：只保留带 command 的服务器（与原逻辑一致），结构校验交给 pydantic
-            cleaned_mcp = []
-            for c in server["mcp"]:
-                if isinstance(c, dict) and str(c.get("command", "")).strip():
-                    cleaned_mcp.append(
-                        {
-                            "name": c.get("name", "mcp"),
-                            "command": c["command"],
-                            "args": c.get("args", []),
-                        }
-                    )
-            server["mcp"] = cleaned_mcp
         if isinstance(server, dict):
-            # tg_token 与 api_key 同理：GET 返回的是打码占位，原样回传会污染真实 token，
-            # 因此回传值等于打码占位（或空）时剔除，仅当用户填了新值才写入。
-            masked_tg = mask_key(settings_mgr.get().get("server", {}).get("tg_token", ""))
-            tg = server.get("tg_token")
-            if isinstance(tg, str) and (not tg.strip() or tg == masked_tg):
-                server.pop("tg_token", None)
-            # server.token（局域网令牌）同理：GET 已打码，前端原样回传打码占位时剔除，
-            # 避免把真实令牌覆盖成一串星号。
-            masked_token = mask_key(settings_mgr.get().get("server", {}).get("token", ""))
-            tok = server.get("token")
-            if isinstance(tok, str) and (not tok.strip() or tok == masked_token):
-                server.pop("token", None)
-        # permission_mode 非法值不写入（pydantic Literal 也会拒绝，这里显式兜底）
-        mode = payload.get("permission_mode")
-        if mode is not None and mode not in ("auto", "approve", "chat"):
+            if isinstance(server.get("mcp"), list):
+                # 只保留带 command 的条目；结构校验交给 pydantic。
+                server["mcp"] = [
+                    {"name": c.get("name", "mcp"), "command": c["command"], "args": c.get("args", [])}
+                    for c in server["mcp"]
+                    if isinstance(c, dict) and str(c.get("command", "")).strip()
+                ]
+            _drop_masked(server, "tg_token", settings_mgr.get().get("server", {}).get("tg_token", ""))
+            _drop_masked(server, "token", settings_mgr.get().get("server", {}).get("token", ""))
+        # permission_mode / agent_mode 非法值不写入（pydantic Literal 也会拒绝，这里显式兜底）
+        if payload.get("permission_mode") is not None and payload["permission_mode"] not in ("auto", "approve", "chat"):
             payload.pop("permission_mode", None)
-        # agent_mode（plan/act）非法值同样不写入
-        amode = payload.get("agent_mode")
-        if amode is not None and amode not in ("plan", "act"):
+        if payload.get("agent_mode") is not None and payload["agent_mode"] not in ("plan", "act"):
             payload.pop("agent_mode", None)
         # 类型强制 / 范围收敛（temperature、max_tokens、approval_timeout、字符串截断等）
         # 全部由 pydantic 模型在 Settings.save() 内完成，不再手写 if/else clamp。

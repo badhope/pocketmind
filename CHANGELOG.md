@@ -9,6 +9,20 @@ Release mechanics are documented in [docs/VERSIONING.md](docs/VERSIONING.md).
 > Entries from 1.2.1 onward are written in English. Entries for 1.2.0 and earlier
 > are preserved verbatim in their original language as a historical record.
 
+## [1.9.6] - 2026-12-05
+
+### Changed
+
+- **Settings payload normalization**: `PUT /api/settings` uses one `_drop_masked`
+  helper for API key, Telegram token and LAN token, so the "masked placeholder
+  must not overwrite the real secret" rule has a single implementation.
+- **Checkpoint sessions**: undo and session-delete share `_checkpoint_session()`
+  instead of duplicating the "reuse shared connection or open a temporary one"
+  fallback in each route.
+- **Settings panel**: `runTask` centralizes busy/error/cleanup for connection
+  test, save, profile save and compact; `NumberField` removes ten repeated
+  label/input/hint blocks.
+
 ## [1.9.5] - 2026-12-05
 
 ### Changed
