@@ -12,7 +12,7 @@
 | 组件 | 变化 |
 |---|---|
 | `AgentRun.kt` | 新增：`run_id`/`seq` 装饰、内存事件日志、订阅队列、终态、异步批量落库；订阅与快照在同一把锁内完成，不漏帧 |
-| `RunManager.kt`（同文件） | 新增：每条用户消息一个 run，Agent 循环在独立线程执行；HTTP 只是订阅者，SSE 断开只移除订阅；`/api/stop` 或删会话才取消 |
+| `AgentRun.kt` 内的 `RunManager` | 新增：每条用户消息一个 run，Agent 循环在独立线程执行；HTTP 只是订阅者，SSE 断开只移除订阅；`/api/stop` 或删会话才取消 |
 | `AgentLoop.kt` | `chat()` 的事件出口从 `SseWriter` 改为 `EventSink`；`Run` 带稳定 `runId`；不再把 HTTP 连接当作执行生命周期 |
 | `Store.kt` | 升到 v4：新增 `run_events` 表与三个索引；批量写入幂等；按 seq 读取；末事件状态；7 天清理；删会话级联删除 |
 | `ApiRouter.kt` | `POST /api/chat` 增加 `X-Run-Id`；新增 `GET /api/runs/active`、`GET /api/runs/{id}`、`GET /api/runs/{id}/events?after=N`；SSE 心跳与合成终态 |

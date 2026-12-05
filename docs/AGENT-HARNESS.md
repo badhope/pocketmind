@@ -22,7 +22,7 @@
 | **单轮墙钟** | **M1.3 新增** | `harness.py:TurnGuard` | 默认 900 秒；防止后台一轮跑一小时 |
 | **单次模型响应墙钟** | **1.9.13 新增** | `agent.py:_loop` | 默认 180 秒；半开连接不再拖到整轮上限 |
 | **单轮 Token 上限** | **1.9.13 新增** | `harness.py:TurnGuard` | 默认 0（不限）；跨多轮 tool loop 累计，达到即停止后续工具 |
-| **RunContext / 事件契约** | **1.9.14 新增 + 1.9.20 原生补齐** | `run_context.py`、`main.py:_push_event`、`AgentRun.kt`、`RunManager.kt` | 每个 run 独立 run_id；队列出口统一补 seq；原生 APK 同样有 X-Run-Id、SQLite 事件日志与断线重放 |
+| **RunContext / 事件契约** | **1.9.14 新增 + 1.9.20 原生补齐** | `run_context.py`、`main.py:_push_event`、`AgentRun.kt`（含 `RunManager`） | 每个 run 独立 run_id；队列出口统一补 seq；原生 APK 同样有 X-Run-Id、SQLite 事件日志与断线重放 |
 | **连续重复调用保护** | **M1.3 新增** | `harness.py:TurnGuard` | 同工具同参数超过阈值即拦截，给模型可恢复错误 |
 | **非法工具参数** | **M1.3 新增** | `agent.py:_run_one_tool` | JSON 坏了直接 failed，绝不用 `{}` 执行写/危险工具 |
 | 上下文预算 / 摘要 / 裁剪 | 已有 + **硬闸** | `_load_history`、`_trim`、`harness.fit_context` | 先归档再裁剪；发送前按预算做最后硬裁剪，保持 tool 对 |
