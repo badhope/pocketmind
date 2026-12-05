@@ -370,11 +370,11 @@ async def main():
         # ---------- B9 导出包含摘要/归档/定时任务 ----------
         import inspect as _ins
 
-        from agentd import main as _main_mod
+        from agentd.routes import data as _data_mod
 
-        exp_src = _ins.getsource(_main_mod)
+        exp_src = _ins.getsource(_data_mod)
         check("B9 导出含 summary/archives", '"summary"' in exp_src and '"archives"' in exp_src)
-        check("B9 导出含定时任务 jobs", '"jobs": []' in exp_src and "scheduler_svc.list()" in exp_src)
+        check("B9 导出含定时任务 jobs", '"jobs": []' in exp_src and ".scheduler.list()" in exp_src)
         await st2.close()
 
     # ---------- B10 清空任务清单有服务端端点（前端"清空"刷新不复活） ----------
@@ -383,11 +383,12 @@ async def main():
     import inspect as _ins
 
     from agentd import main as _main_mod
+    from agentd.routes import sessions as _sessions_mod
 
     routes = [(list(getattr(r, "methods", None) or []), getattr(r, "path", "")) for r in _main_mod.app.routes]
     del_todos = [m for m, p in routes if p == "/api/sessions/{sid}/todos" and "DELETE" in m]
     check("B10 DELETE /api/sessions/{sid}/todos 已注册", bool(del_todos))
-    src10 = _ins.getsource(_main_mod)
+    src10 = _ins.getsource(_sessions_mod)
     check("B10 清空走 clear_todos 落库", ".clear_todos(sid)" in src10)
 
     print(f"\n结果: {len(passed)} 通过 / {len(failed)} 失败")

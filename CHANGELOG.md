@@ -9,6 +9,28 @@ Release mechanics are documented in [docs/VERSIONING.md](docs/VERSIONING.md).
 > Entries from 1.2.1 onward are written in English. Entries for 1.2.0 and earlier
 > are preserved verbatim in their original language as a historical record.
 
+## [1.9.8] - 2026-12-05
+
+### Changed
+
+- **Domain route modules**: the 45 HTTP handlers that lived as closures in
+  `create_app()` are now split into `agentd/routes/{chat,sessions,jobs,system,
+  memory,tools,data,settings}.py`. Each module exports a `build_router(deps)`
+  factory; `create_app()` only assembles the dependency container and includes
+  the routers, shrinking from 1,732 to 872 lines.
+- **Explicit route dependencies**: `routes/deps.py` carries settings, approval,
+  live store/scheduler/MCP getters, runtime callables and export metadata. Route
+  modules no longer import `main`, so adding a feature module does not grow the
+  application entrypoint.
+- **Compatibility kept**: path strings, route order, public `/api/health`, the
+  single `check_token` router dependency, workspace sub-router and WebSocket
+  handshake auth are unchanged.
+
+### Tests
+
+- Horizontal-audit checks now inspect the domain module that owns the code
+  (`routes.data` / `routes.sessions`) instead of `main.py`.
+
 ## [1.9.7] - 2026-12-05
 
 ### Changed
