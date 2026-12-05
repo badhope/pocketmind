@@ -31,9 +31,10 @@ from .config import Settings
 from .memory import Store
 from .notify import notify
 from .profile_memory import ProfileMemory
+from .run_context import RunContext
 from .skills import SkillRegistry
 
-VERSION = "1.9.13"
+VERSION = "1.9.14"
 APP_NAME = "口袋智灵"
 
 # 导出格式版本（/api/export 的 format_version 字段）。
@@ -99,24 +100,43 @@ TG_CHAT_ID: str = ""
 tg_gateway = None  # TelegramGateway 实例（未启用时为 None）
 
 
-def _new_run(queue: asyncio.Queue, pending: list[str] | None = None) -> dict:
+def _new_run(queue: asyncio.Queue, pending: list[str] | None = None, session_id: str = "") -> dict:
     """统一的 run 记录结构。
 
     所有字段一次给全：此前两处字面量一个有 cancelled 一个没有，
     读的地方靠 .get("cancelled") 默认值兜着——能跑，但"取消语义"依赖默认值
     是很容易被后来者改错的写法（新增入口漏字段 → 取消失效）。
     """
-    return {"task": None, "queue": queue, "pending": pending or [], "cancelled": False}
+    ctx = RunContext(session_id=session_id)
+    return {
+        "task": None,
+        "queue": queue,
+        "pending": pending or [],
+        "cancelled": False,
+        "run_id": ctx.run_id,
+        "context": ctx,
+    }
+
+
+def _push_event(run: dict | None, event: dict) -> None:
+    """所有 run 事件的唯一出口：补 run_id/seq 后入队。"""
+    if not run:
+        return
+    q = run.get("queue")
+    if q is None:
+        return
+    ctx = run.get("context")
+    q.put_nowait(ctx.decorate(event) if ctx is not None else event)
 
 
 def emit_now(session_id: str):
     """取该会话的 SSE 事件队列，返回一个异步 emit 回调；无进行中任务时返回 None。"""
-    q = runs.get(session_id, {}).get("queue")
-    if q is None:
+    run = runs.get(session_id)
+    if not run or run.get("queue") is None:
         return None
 
     async def _emit(ev: dict):
-        q.put_nowait(ev)
+        _push_event(run, ev)
 
     return _emit
 
@@ -210,15 +230,15 @@ async def run_agent(session_id: str, message: str) -> None:
         run = runs.get(session_id)
         if run:
             run["cancelled"] = True
-        q = runs.get(session_id, {}).get("queue")
-        if q:
-            q.put_nowait({"type": "error", "message": "已停止"})
+        run = runs.get(session_id)
+        if run:
+            _push_event(run, {"type": "error", "message": "已停止"})
         _notify_bg("口袋智灵", "已停止")
         raise
     except Exception as e:  # noqa: BLE001 —— 服务端兜底，不能静默
-        q = runs.get(session_id, {}).get("queue")
-        if q:
-            q.put_nowait({"type": "error", "message": str(e)})
+        run = runs.get(session_id)
+        if run:
+            _push_event(run, {"type": "error", "message": str(e)})
         # 异常信息可能含 API Key/内部路径，须脱敏后再通知
         err_raw = str(e)[:120]
         err_safe = re.sub(r'(api_key|token|secret|password)=[^\s&]+', r'\1=***', err_raw, flags=re.IGNORECASE)
@@ -251,7 +271,7 @@ async def run_agent(session_id: str, message: str) -> None:
         if pending and still_exists:
             nxt = pending.pop(0)
             queue2: asyncio.Queue = asyncio.Queue()
-            runs[session_id] = _new_run(queue2, pending)
+            runs[session_id] = _new_run(queue2, pending, session_id)
             task2 = asyncio.create_task(run_agent(session_id, nxt))
             runs[session_id]["task"] = task2
 
@@ -281,7 +301,7 @@ async def run_agent_for_job(session_id: str, message: str) -> None:
     # 必须用 _new_run()：这里此前是手写字面量且少了 "cancelled" 字段，靠
     # run_agent 里的 .get("cancelled") 默认值兜着——一旦默认值改掉，定时任务
     # 的「停止」就会失效（任务还在跑、取消标志读不到）。
-    runs.setdefault(session_id, _new_run(asyncio.Queue()))
+    runs.setdefault(session_id, _new_run(asyncio.Queue(), session_id=session_id))
     await run_agent(session_id, message)
 
 

@@ -189,6 +189,7 @@ if [ "$RUN_BACKEND" = 1 ]; then
   step "p43 生命周期（注入 store/scheduler 的启停顺序）" run_py smoke/p43_lifecycle_test.py
   step "p44 模型能力目录（窗口估算 / 自动上下文预算）" run_py smoke/p44_model_catalog_test.py
   step "p45 Harness 预算（单轮 token / 单次模型墙钟）" run_py smoke/p45_harness_budget_test.py
+  step "p46 RunContext（run_id / 事件 seq / 队列出口）" run_py smoke/p46_run_context_test.py
   step "版本一致性（main.py / package.json / gradle.properties）" run_py tests/check_version.py
   if [ "$WITH_DEP_AUDIT" = 1 ]; then
     step "p22 依赖漏洞扫描（OSV.dev，需外网）" run_py smoke/p22_dep_audit_test.py

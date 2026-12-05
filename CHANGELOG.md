@@ -9,6 +9,25 @@ Release mechanics are documented in [docs/VERSIONING.md](docs/VERSIONING.md).
 > Entries from 1.2.1 onward are written in English. Entries for 1.2.0 and earlier
 > are preserved verbatim in their original language as a historical record.
 
+## [1.9.14] - 2026-12-05
+
+### Added
+
+- **RunContext**: each user turn gets a 12-character `run_id` plus start time
+  and event counter. `RunContext.snapshot()` returns a body-free summary.
+- **Unified event envelope**: every event leaving the SSE queue through
+  `_push_event` now carries `run_id` and monotonic `seq`; explicitly supplied
+  fields are preserved. Cancellation and exception events use the same path,
+  so no branch bypasses the envelope.
+- Harness documentation now records the RunContext contract and the new
+  `p46` regression suite.
+
+### Tests
+
+- New `smoke/p46_run_context_test.py`: unique IDs, sequence monotonicity,
+  explicit-field preservation, queue decoration and missing-run behavior.
+- Backend gate: 62 / 62.
+
 ## [1.9.13] - 2026-12-05
 
 ### Added

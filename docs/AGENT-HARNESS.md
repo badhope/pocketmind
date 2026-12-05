@@ -2,7 +2,7 @@
 
 > 这份文档回答一个问题：PocketMind 的 Agent 除了「会聊天、会调工具」之外，
 > 运行时该有的基础件是否齐全。对应代码在 `agentd/agent.py`、`agentd/harness.py`
-> 与 `agentd/tools/`，回归套件是 `smoke/p40_harness_test.py` 与 `smoke/p45_harness_budget_test.py`。
+> 与 `agentd/tools/`，回归套件是 `smoke/p40_harness_test.py`、`smoke/p45_harness_budget_test.py` 与 `smoke/p46_run_context_test.py`。
 
 ## 1. 基线矩阵（26 项）
 
@@ -20,6 +20,7 @@
 | **单轮墙钟** | **M1.3 新增** | `harness.py:TurnGuard` | 默认 900 秒；防止后台一轮跑一小时 |
 | **单次模型响应墙钟** | **1.9.13 新增** | `agent.py:_loop` | 默认 180 秒；半开连接不再拖到整轮上限 |
 | **单轮 Token 上限** | **1.9.13 新增** | `harness.py:TurnGuard` | 默认 0（不限）；跨多轮 tool loop 累计，达到即停止后续工具 |
+| **RunContext / 事件契约** | **1.9.14 新增** | `run_context.py`、`main.py:_push_event` | 每个 run 独立 run_id；队列出口统一补 seq，前端/日志按同一契约定位运行 |
 | **连续重复调用保护** | **M1.3 新增** | `harness.py:TurnGuard` | 同工具同参数超过阈值即拦截，给模型可恢复错误 |
 | **非法工具参数** | **M1.3 新增** | `agent.py:_run_one_tool` | JSON 坏了直接 failed，绝不用 `{}` 执行写/危险工具 |
 | 上下文预算 / 摘要 / 裁剪 | 已有 + **硬闸** | `_load_history`、`_trim`、`harness.fit_context` | 先归档再裁剪；发送前按预算做最后硬裁剪，保持 tool 对 |
@@ -76,6 +77,16 @@
 `agent.max_turn_tokens`（默认 0 = 不限）累计本轮所有 LLM 调用的 usage；
 达到上限时停止后续工具调用并发出 `error`。它和 `context.budget_tokens`
 不同：后者限制「发给模型的上下文」，前者限制「这一轮实际花掉多少 token」。
+
+### RunContext 与事件契约
+
+每次用户消息对应一个 `RunContext`，生成 12 位 `run_id`。所有从 `emit_now`
+队列出去的 SSE 事件在唯一出口 `_push_event` 补 `run_id` 和单调递增的 `seq`；
+调用方已经显式给出的字段不覆盖。取消/异常事件也走同一出口，不再有绕过队列
+直接 `put_nowait` 的分支。
+
+这一步只解决「事件属于哪次运行、顺序是否可判定」，不改变事件类型和前端
+协议；断线重连/日志关联可以按 `run_id` 把一次 run 的事件串起来。
 
 ### 上下文硬闸
 
