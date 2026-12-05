@@ -51,7 +51,9 @@ import {
   type WorkspaceTree,
 } from "../api";
 import { IconCode, IconFolder } from "./icons";
-import { WorkspaceEditor } from "./WorkspaceEditor";
+const WorkspaceEditor = lazy(() =>
+  import("./WorkspaceEditor").then((m) => ({ default: m.WorkspaceEditor })),
+);
 const WorkspaceTerminal = lazy(() =>
   import("./WorkspaceTerminal").then((m) => ({ default: m.WorkspaceTerminal })),
 );
@@ -145,6 +147,23 @@ export function WorkspacePage() {
   const [tasks, setTasks] = useState<WorkspaceTask[]>([]);
   const [panelBusy, setPanelBusy] = useState("");
   const theme = useAgentStore((s) => s.theme);
+
+  /** 统一错误归一：省掉每个操作各写一遍 try/catch。 */
+  const runAction = async (fn: () => Promise<void>) => {
+    setError("");
+    try {
+      await fn();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  /** 统一忙态 + 错误归一：省掉每个操作各写一遍 try/catch/finally。 */
+  const runBusy = async (setBusy: (v: string) => void, key: string, fn: () => Promise<void>) => {
+    setBusy(key);
+    await runAction(fn);
+    setBusy("");
+  };
 
   const dark = theme === "dark" || (theme === "system" && !window.matchMedia("(prefers-color-scheme: light)").matches);
 
@@ -240,33 +259,17 @@ export function WorkspacePage() {
     return () => window.clearInterval(timer);
   }, [prootStatus?.bootstrap, loadProot]);
 
-  const startProotBootstrap = async () => {
-    setProotBusy("install");
-    setError("");
-    try {
-      await bootstrapWorkspaceProot(prootProfile);
-      setStatus(`正在安装 ${prootProfile === "full" ? "完整" : "最小"}开发环境；可关闭面板，后台继续`);
-      await loadProot();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setProotBusy("");
-    }
-  };
+  const startProotBootstrap = () => runBusy(setProotBusy, "install", async () => {
+    await bootstrapWorkspaceProot(prootProfile);
+    setStatus(`正在安装 ${prootProfile === "full" ? "完整" : "最小"}开发环境；可关闭面板，后台继续`);
+    await loadProot();
+  });
 
-  const runProotSelfTest = async () => {
-    setProotBusy("test");
-    setError("");
-    try {
-      const r = await selfTestWorkspaceProot();
-      setProotTest(r);
-      await loadProot();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setProotBusy("");
-    }
-  };
+  const runProotSelfTest = () => runBusy(setProotBusy, "test", async () => {
+    const r = await selfTestWorkspaceProot();
+    setProotTest(r);
+    await loadProot();
+  });
 
   const openFile = useCallback(async (path: string, line?: number) => {
     setError("");
@@ -358,37 +361,24 @@ export function WorkspacePage() {
   const runBackground = async () => {
     const cmd = command.trim();
     if (!cmd) return;
-    setError("");
-    try {
+    await runAction(async () => {
       const t = await startWorkspaceTask(cmd, cwd, 300);
       setPanel("tasks");
       setStatus(`后台任务已启动：${t.id}`);
       await refreshTasks();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    }
+    });
   };
 
-  const cancelTask = async (id: string) => {
-    setPanelBusy(id);
-    setError("");
-    try {
-      const r = await cancelWorkspaceTask(id);
-      if (r.error) throw new Error(r.error);
-      setStatus("已请求取消任务");
-      await refreshTasks();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setPanelBusy("");
-    }
-  };
+  const cancelTask = (id: string) => runBusy(setPanelBusy, id, async () => {
+    const r = await cancelWorkspaceTask(id);
+    if (r.error) throw new Error(r.error);
+    setStatus("已请求取消任务");
+    await refreshTasks();
+  });
 
-  const undoAllChanges = async () => {
+  const undoAllChanges = () => {
     if (!window.confirm(`撤销本次变更集里的全部 ${changes.length} 项改动？已单独改过的文件会被跳过。`)) return;
-    setPanelBusy("all");
-    setError("");
-    try {
+    return runBusy(setPanelBusy, "all", async () => {
       const r = await undoAllWorkspaceChanges();
       if (r.failed > 0) {
         const failed = r.results.filter((x) => !x.ok).map((x) => x.path).slice(0, 3).join("、");
@@ -397,18 +387,12 @@ export function WorkspacePage() {
         setStatus(`已撤销变更集：${r.restored} 项`);
       }
       await refreshChanges();
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setPanelBusy("");
-    }
+    });
   };
 
-  const undoChange = async (c: WorkspaceChange) => {
+  const undoChange = (c: WorkspaceChange) => {
     if (!window.confirm(`撤销 ${c.path} 的这次${c.kind === "delete" ? "删除" : "修改"}？`)) return;
-    setPanelBusy(c.id);
-    setError("");
-    try {
+    return runBusy(setPanelBusy, c.id, async () => {
       const r = await undoWorkspaceChange(c.id);
       if (r.error) throw new Error(r.error);
       if (current?.path === c.path) {
@@ -422,24 +406,17 @@ export function WorkspacePage() {
       await refreshChanges();
       refreshCurrentTree();
       setStatus("已撤销");
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setPanelBusy("");
-    }
+    });
   };
 
   const doSearch = async () => {
     const q = query.trim();
     if (!q) return;
-    setError("");
-    try {
+    await runAction(async () => {
       const r = await searchWorkspace(q, tree?.path || info?.root || ".");
       setHits(r.results);
       setStatus(`搜索到 ${r.results.length} 条${r.truncated ? "（已截断）" : ""}`);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    }
+    });
   };
 
   const refreshGit = useCallback(async (base?: string) => {
@@ -477,20 +454,12 @@ export function WorkspacePage() {
     setPanel("git");
   };
 
-  const initGit = async () => {
-    setGitBusy("init");
-    setError("");
-    try {
-      const g = await initWorkspaceGit(cwd || info?.root || ".");
-      setGit(g);
-      await refreshGit();
-      setStatus("已初始化 Git 仓库");
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setGitBusy("");
-    }
-  };
+  const initGit = () => runBusy(setGitBusy, "init", async () => {
+    const g = await initWorkspaceGit(cwd || info?.root || ".");
+    setGit(g);
+    await refreshGit();
+    setStatus("已初始化 Git 仓库");
+  });
 
   const openAudit = async () => {
     setAuditBusy(true);
@@ -506,11 +475,9 @@ export function WorkspacePage() {
     }
   };
 
-  const cloneRepo = async () => {
+  const cloneRepo = () => {
     if (!cloneUrl.trim() || !cloneTarget.trim()) return;
-    setGitBusy("clone");
-    setError("");
-    try {
+    return runBusy(setGitBusy, "clone", async () => {
       const g = await cloneWorkspaceRepo(cloneUrl.trim(), cloneTarget.trim(), cloneBranch.trim());
       setGit(g);
       setCloneUrl("");
@@ -518,37 +485,25 @@ export function WorkspacePage() {
       await loadTree(info?.root || ".");
       await refreshGit(g.repo_root);
       setStatus(`已克隆到 ${cloneTarget}`);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setGitBusy("");
-    }
+    });
   };
 
-  const pullRepo = async () => {
+  const pullRepo = () => {
     if (!git) return;
-    setGitBusy("pull");
-    setError("");
-    try {
+    return runBusy(setGitBusy, "pull", async () => {
       const r = await pullWorkspaceRepo(git.repo_root || cwd);
       setGit(r.state);
       const c = await getWorkspaceConflicts(git.repo_root || cwd);
       setConflicts(c.items ?? []);
       setStatus(r.ok ? `已拉取 ${r.merge_status || ""}` : (r.message || "拉取有冲突，请处理"));
       refreshCurrentTree();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setGitBusy("");
-    }
+    });
   };
 
-  const createBranch = async () => {
+  const createBranch = () => {
     const name = newBranch.trim();
     if (!git || !name) return;
-    setGitBusy("branch");
-    setError("");
-    try {
+    return runBusy(setGitBusy, "branch", async () => {
       await checkoutWorkspaceBranch(git.repo_root || cwd, name, true);
       setNewBranch("");
       setCurrent(null);
@@ -556,53 +511,35 @@ export function WorkspacePage() {
       await loadTree(tree?.path || cwd);
       await refreshGit();
       setStatus(`已新建并切换到 ${name}`);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setGitBusy("");
-    }
+    });
   };
 
-  const commitAll = async () => {
+  const commitAll = () => {
     if (!git) return;
-    setGitBusy("commit-all");
-    setError("");
-    try {
+    return runBusy(setGitBusy, "commit-all", async () => {
       const r = await commitWorkspaceChanges(git.repo_root || cwd, commitMessage.trim() || "chore: workspace snapshot");
       setGit(r.state);
       await refreshGit();
       setStatus(r.commit ? `已提交 ${r.commit}` : "已提交");
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setGitBusy("");
-    }
+    });
   };
 
-  const checkoutBranch = async (branch: string) => {
+  const checkoutBranch = (branch: string) => {
     if (!git) return;
     if (!git.clean && !window.confirm("工作区有未提交改动，切换分支会被拒绝。仍要尝试？")) return;
-    setGitBusy(`checkout:${branch}`);
-    setError("");
-    try {
+    return runBusy(setGitBusy, `checkout:${branch}`, async () => {
       await checkoutWorkspaceBranch(git.repo_root || cwd, branch);
       setCurrent(null);
       setDraft("");
       await loadTree(tree?.path || cwd);
       await refreshGit();
       setStatus(`已切换到 ${branch}`);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setGitBusy("");
-    }
+    });
   };
 
-  const startMerge = async () => {
+  const startMerge = () => {
     if (!git || !gitTarget.trim()) return;
-    setGitBusy("merge");
-    setError("");
-    try {
+    return runBusy(setGitBusy, "merge", async () => {
       const r = await previewWorkspaceMerge(git.repo_root || cwd, gitTarget.trim());
       if (r.state) setGit(r.state);
       setMergeCheckpoint(r.checkpoint ?? null);
@@ -612,19 +549,13 @@ export function WorkspacePage() {
         setConflictOpen(null);
       }
       setStatus(r.clean ? "已进入合并状态：无冲突，可提交合并" : `合并有 ${r.conflicts?.length || 0} 个冲突文件，先解决冲突`);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setGitBusy("");
-    }
+    });
   };
 
-  const abortMerge = async () => {
+  const abortMerge = () => {
     if (!git) return;
     if (!window.confirm("中止合并并恢复到合并前状态？")) return;
-    setGitBusy("abort");
-    setError("");
-    try {
+    return runBusy(setGitBusy, "abort", async () => {
       const r = await abortWorkspaceMerge(git.repo_root || cwd);
       setGit(r.state);
       setMergeCheckpoint(r.checkpoint ?? null);
@@ -632,37 +563,25 @@ export function WorkspacePage() {
       setConflictOpen(null);
       refreshCurrentTree();
       setStatus("已中止合并");
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setGitBusy("");
-    }
+    });
   };
 
-  const undoMerge = async () => {
+  const undoMerge = () => {
     if (!git) return;
     if (!window.confirm("撤销刚提交的合并，回到合并前？工作区会被重置。")) return;
-    setGitBusy("undo");
-    setError("");
-    try {
+    return runBusy(setGitBusy, "undo", async () => {
       const r = await undoWorkspaceMerge(git.repo_root || cwd);
       setGit(r.state);
       setMergeCheckpoint(r.checkpoint ?? null);
       setConflicts([]);
       refreshCurrentTree();
       setStatus("已撤销合并");
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setGitBusy("");
-    }
+    });
   };
 
-  const commitMerge = async () => {
+  const commitMerge = () => {
     if (!git) return;
-    setGitBusy("commit");
-    setError("");
-    try {
+    return runBusy(setGitBusy, "commit", async () => {
       const r = await commitWorkspaceMerge(git.repo_root || cwd, gitMessage.trim());
       if (r.state) setGit(r.state);
       setMergeCheckpoint(r.checkpoint ?? null);
@@ -670,18 +589,12 @@ export function WorkspacePage() {
       setConflictOpen(null);
       refreshCurrentTree();
       setStatus("合并已提交");
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setGitBusy("");
-    }
+    });
   };
 
-  const loadBlocks = async (path: string) => {
+  const loadBlocks = (path: string) => {
     if (!git) return;
-    setBlockBusy(`load:${path}`);
-    setError("");
-    try {
+    return runBusy(setBlockBusy, `load:${path}`, async () => {
       const r = await getWorkspaceConflictBlocks(git.repo_root || cwd, path);
       const list = r.blocks ?? [];
       setBlocks((prev) => ({ ...prev, [path]: list }));
@@ -690,24 +603,18 @@ export function WorkspacePage() {
         [path]: Object.fromEntries(list.map((b) => [b.index, "ours" as const])),
       }));
       if (!list.length) setStatus("这个文件没有可拆分的冲突块，请用手动解决");
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBlockBusy("");
-    }
+    });
   };
 
   const chooseBlock = (path: string, index: number, side: "ours" | "theirs" | "base") => {
     setBlockChoices((prev) => ({ ...prev, [path]: { ...(prev[path] || {}), [index]: side } }));
   };
 
-  const resolveBlocks = async (path: string) => {
+  const resolveBlocks = (path: string) => {
     if (!git) return;
     const list = blocks[path] || [];
     const choices = blockChoices[path] || {};
-    setBlockBusy(`resolve:${path}`);
-    setError("");
-    try {
+    return runBusy(setBlockBusy, `resolve:${path}`, async () => {
       const r = await resolveWorkspaceConflictBlocks(
         git.repo_root || cwd, path,
         list.map((b) => ({ index: b.index, side: choices[b.index] || "ours" })),
@@ -728,20 +635,14 @@ export function WorkspacePage() {
       setConflictOpen(c.items?.[0]?.path || null);
       setStatus(r.remaining.length ? `已按块解决 ${path}，还剩 ${r.remaining.length} 个冲突` : "冲突已全部解决，可提交合并");
       refreshCurrentTree();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBlockBusy("");
-    }
+    });
   };
 
-  const resolveConflict = async (
+  const resolveConflict = (
     path: string, strategy: "ours" | "theirs" | "manual", content?: string,
   ) => {
     if (!git) return;
-    setGitBusy(`resolve:${path}:${strategy}`);
-    setError("");
-    try {
+    return runBusy(setGitBusy, `resolve:${path}:${strategy}`, async () => {
       const r = await resolveWorkspaceConflict(git.repo_root || cwd, path, strategy, content);
       if (r.state) setGit(r.state);
       setManualDrafts((prev) => {
@@ -754,69 +655,57 @@ export function WorkspacePage() {
       setConflictOpen(c.items?.[0]?.path || null);
       setStatus(r.remaining.length ? `已解决 ${path}，还剩 ${r.remaining.length} 个冲突` : "冲突已全部解决，可提交合并");
       refreshCurrentTree();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setGitBusy("");
-    }
+    });
   };
 
   const newFile = async () => {
     const name = window.prompt("新文件名（相对当前目录）", "untitled.txt");
     if (!name) return;
     const path = joinPath(tree?.path || cwd, name);
-    try {
+    await runAction(async () => {
       await putWorkspaceFile(path, "", null);
       await loadTree(tree?.path || cwd);
       await openFile(path);
       setStatus(`已创建 ${path}`);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    }
+    });
   };
 
   const newDir = async () => {
     const name = window.prompt("新目录名（相对当前目录）", "src");
     if (!name) return;
     const path = joinPath(tree?.path || cwd, name);
-    try {
+    await runAction(async () => {
       await makeWorkspaceDir(path);
       await loadTree(tree?.path || cwd);
       setStatus(`已创建 ${path}`);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    }
+    });
   };
 
   const rename = async () => {
     if (!current) return;
     const name = window.prompt("重命名为", current.path);
     if (!name || name === current.path) return;
-    try {
+    await runAction(async () => {
       await renameWorkspace(current.path, name);
       setCurrent(null);
       setDraft("");
       await loadTree(tree?.path || cwd);
       await openFile(name);
       setStatus("已重命名");
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    }
+    });
   };
 
   const remove = async () => {
     if (!current) return;
     if (!window.confirm(`删除 ${current.path}？${info?.features.changes !== false ? "文件会先备份；" : "原生运行时删除不可撤销；"}目录只允许删空目录。`)) return;
-    try {
+    await runAction(async () => {
       await deleteWorkspaceFile(current.path);
       setCurrent(null);
       setDraft("");
       refreshCurrentTree();
       void refreshChanges();
       setStatus("已删除");
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    }
+    });
   };
 
   const entries = useMemo(() => tree?.entries ?? [], [tree]);
@@ -985,14 +874,16 @@ export function WorkspacePage() {
                   </button>
                 </div>
               </div>
-              <WorkspaceEditor
-                path={current.path}
-                value={draft}
-                dark={dark}
-                jumpLine={jumpLine}
-                onChange={(next) => setDraft(next)}
-                onSave={() => void save()}
-              />
+              <Suspense fallback={<div className="ws-empty">编辑器加载中…</div>}>
+                <WorkspaceEditor
+                  path={current.path}
+                  value={draft}
+                  dark={dark}
+                  jumpLine={jumpLine}
+                  onChange={(next) => setDraft(next)}
+                  onSave={() => void save()}
+                />
+              </Suspense>
             </>
           ) : (
             <div className="ws-empty">

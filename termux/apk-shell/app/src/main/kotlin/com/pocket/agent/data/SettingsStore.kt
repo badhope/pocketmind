@@ -80,6 +80,34 @@ class SettingsStore(context: Context) {
         return if (m in setOf("plan", "act")) m else "act"
     }
 
+    /** MCP 客户端配置；缺省为空配置，避免每个调用方各自拼默认值。 */
+    @Synchronized fun mcpClientCfg(): JSONObject =
+        data.optJSONObject("mcp_client")
+            ?: JSONObject().put("enabled", false).put("servers", org.json.JSONArray())
+
+    /**
+     * Agent 运行时护栏（与 Python config.py 的 agent 段同名）。
+     * 范围必须在这里收敛：越界值会让循环跑一小时或永远不触发重复保护。
+     */
+    @Synchronized fun agentCfg(): AgentCfg {
+        val a = data.optJSONObject("agent") ?: JSONObject()
+        fun clamped(key: String, default: Int, min: Int, max: Int): Int =
+            a.optInt(key, default).coerceIn(min, max)
+        return AgentCfg(
+            maxToolChainDepth = clamped("max_tool_chain_depth", 8, 1, 50),
+            maxToolRetries = clamped("max_tool_retries", 2, 0, 5),
+            maxTurnSeconds = clamped("max_turn_seconds", 900, 1, 3600),
+            repeatToolLimit = clamped("repeat_tool_limit", 3, 0, 10),
+        )
+    }
+
+    class AgentCfg(
+        val maxToolChainDepth: Int,
+        val maxToolRetries: Int,
+        val maxTurnSeconds: Int,
+        val repeatToolLimit: Int,
+    )
+
     /**
      * 上下文预算（与 Python config.py 的 context 段同名字段）。
      *
@@ -186,6 +214,7 @@ class SettingsStore(context: Context) {
               "permission_mode": "approve",
               "agent_mode": "act",
               "server": {"approval_timeout": 120},
+              "mcp_client": {"enabled": false, "servers": [], "timeout": 15},
               "context": {"budget_tokens": 0, "auto_compress": false, "compress_threshold": 0.8}
             }
         """.trimIndent()

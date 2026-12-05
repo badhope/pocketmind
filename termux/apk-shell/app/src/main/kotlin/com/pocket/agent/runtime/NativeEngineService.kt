@@ -9,6 +9,8 @@ import com.pocket.agent.agent.AgentLoop
 import com.pocket.agent.agent.ApprovalCenter
 import com.pocket.agent.data.SettingsStore
 import com.pocket.agent.data.Store
+import com.pocket.agent.skills.SkillRegistry
+import com.pocket.agent.tools.ToolRegistry
 import com.pocket.agent.tools.TtsPool
 
 /**
@@ -38,12 +40,18 @@ class NativeEngineService : Service() {
         val settings = SettingsStore(this)
         val approval = ApprovalCenter(this)
         AgentLoop.appContext = { applicationContext }
-        val agent = AgentLoop(store, settings, approval)
+        val skills = SkillRegistry.forContext(applicationContext)
+        val agent = AgentLoop(store, settings, approval, skills)
         val scheduler = NativeScheduler(this, store, agent)
         val router = ApiRouter(this, store, settings, approval, agent, {
             engine?.takeIf { it.state == EngineState.RUNNING }
-        }, scheduler)
+        }, scheduler, skills)
         this.router = router
+        // MCP 连接可能等 15s/服务器，不能堵主线程；启动后台刷新，失败只降级该能力。
+        Thread {
+            runCatching { McpManager.refresh(settings, applicationContext) }
+                .onFailure { Log.w(TAG, "mcp refresh failed: ${it.message}") }
+        }.start()
         // 服务起来就把闹钟全量重排一次：进程可能刚被系统杀掉重启，
         // 而 AlarmManager 里的旧闹钟指向的 job 可能已被删除或停用。
         try {
@@ -99,6 +107,7 @@ class NativeEngineService : Service() {
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onDestroy() {
+        ToolRegistry.removeDynamicGroup("agent")
         TtsPool.shutdown()
         engine?.stop()
         engine = null

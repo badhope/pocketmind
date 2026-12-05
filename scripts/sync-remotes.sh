@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# 把当前仓库同步到全部远程并核对一致性。
+# 把当前仓库同步到三个平台并核对 main 一致性。
 #
 # 用法：
-#   bash scripts/sync-remotes.sh                 # 推 main 到全部远程
+#   bash scripts/sync-remotes.sh                 # 推 main 到 GitHub / Gitee / GitCode
 #   bash scripts/sync-remotes.sh --tags          # 同时推 tags
 #   bash scripts/sync-remotes.sh --dry-run       # 只打印将要执行的命令
 #
-# 前置：本机凭据库已注入（见 ~/.zcode/secrets/README.md）。URL 里不要写 token。
-# 退出码：0 = 所有远程都推成功且 tree 一致；1 = 有远程失败或 tree 不一致。
+# 前置：本机凭据库已注入。URL 里不要写 token。
+# 退出码：0 = 三个远程都推成功且 main 指向同一 commit；1 = 有失败或漂移。
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
@@ -17,22 +17,19 @@ for arg in "$@"; do
   case "$arg" in
     --tags) PUSH_TAGS=1 ;;
     --dry-run) DRY=1 ;;
-    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
     *) echo "未知参数：$arg" >&2; exit 2 ;;
   esac
 done
 
-# 字段：名称|URL|推送模式（plain = 快进推送；mirror = 允许 force-with-lease）
-# 为什么 GitHub 三个镜像要 force：它们的历史与主仓不同源（早前是独立重建的提交，
-# 同一个 tree 但不同 hash）。普通 push 一定被拒；用 force-with-lease 把同一提交
-# 推过去，才能让五处的 commit/tree 完全一致——这正是「多平台同步」的定义。
-# lease 语义保证：如果别人在此期间推了新提交，本次会失败而不是覆盖。
+# 字段：名称|URL|推送模式（plain = 只允许快进；mirror = 允许 force-with-lease）
+# GitHub 是唯一主平台：origin 必须指向 badhope，main 以它为准。
+# Gitee / GitCode 是镜像：历史可能与 GitHub 不同源，用 force-with-lease 收敛；
+# lease 语义保证别人在此期间推了新提交时本次失败，而不是盲目覆盖。
 REMOTES=(
-  "origin|https://gitcode.com/badhope/pocketmind.git|plain"
-  "gitee|https://gitee.com/badhope/pocketmind.git|plain"
-  "github|https://github.com/X33834/pocketmind.git|mirror"
-  "gh-morning|https://github.com/Morningstar202604/pocketmind.git|mirror"
-  "gh-badhope|https://github.com/badhope/pocketmind.git|mirror"
+  "origin|https://github.com/badhope/pocketmind.git|plain"
+  "gitee|https://gitee.com/badhope/pocketmind.git|mirror"
+  "gitcode|https://gitcode.com/badhope/pocketmind.git|mirror"
 )
 
 run() {
@@ -99,4 +96,4 @@ if [ "$DRY" = 1 ]; then
   echo "结果：dry-run 完成（未实际推送；上面列出的命令即真实执行内容）"
   exit 0
 fi
-echo "结果：全部远程已同步到 $LOCAL_SHA"
+echo "结果：三个平台的 main 已同步到 $LOCAL_SHA"

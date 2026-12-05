@@ -50,6 +50,7 @@ class ApprovalCenter:
         self._never: set[str] = set()         # 全局黑名单：{tool}（跨会话，优先级最高）
         self._timeout_cb = timeout_cb or (lambda: 120)
         self._persist_path = persist_path
+        self._audit_path = persist_path.with_name("approval_audit.jsonl") if persist_path else None
         if persist_path:
             self._load()
 
@@ -88,6 +89,45 @@ class ApprovalCenter:
             )
         except Exception:
             pass  # 写盘失败不影响运行时；下次重启会读旧版本
+
+    def _audit(self, session_id: str, tool_call_id: str, name: str, risk: str,
+               decision: str, timeout: int = 0) -> None:
+        """追加一条审批结论。审计失败绝不影响审批本身。"""
+        if not self._audit_path:
+            return
+        try:
+            self._audit_path.parent.mkdir(parents=True, exist_ok=True)
+            rec = {
+                "ts": time.time(),
+                "session_id": session_id,
+                "tool_call_id": tool_call_id,
+                "name": name,
+                "risk": risk,
+                "decision": decision,
+                "timeout": timeout,
+            }
+            with self._audit_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    def audit(self, limit: int = 50) -> list[dict]:
+        """最近的审批结论（旧→新）。前端审计面板按此渲染，重启后仍可追溯。"""
+        if not self._audit_path or not self._audit_path.exists():
+            return []
+        try:
+            lines = self._audit_path.read_text(encoding="utf-8").splitlines()[-limit:]
+        except OSError:
+            return []
+        out: list[dict] = []
+        for line in lines:
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(rec, dict):
+                out.append(rec)
+        return out
 
     # ---------- 查询 ----------
 
@@ -139,10 +179,12 @@ class ApprovalCenter:
     ) -> str:
         # 黑名单最优先：直接拒绝，不建门、不等待（调用方也不会推审批卡）
         if tool_name in self._never:
+            self._audit(session_id, tool_call_id, tool_name, risk, "deny_blacklist")
             return "deny"
         # 旧的全局白名单可能含 run_shell 这类危险工具；危险等级必须逐次确认，
         # 不能被旧数据静默放行。
         if self.is_auto_allowed(session_id, tool_name) and risk != "danger":
+            self._audit(session_id, tool_call_id, tool_name, risk, "allow_auto")
             return "allow"
         timeout = self._timeout_cb()
         gate = {
@@ -164,6 +206,7 @@ class ApprovalCenter:
         try:
             await asyncio.wait_for(event.wait(), timeout=timeout)
         except TimeoutError:
+            self._audit(session_id, tool_call_id, tool_name, risk, "timeout", timeout)
             return "timeout"  # 超时默认拒绝（安全优先）
         finally:
             self._gates.pop((session_id, tool_call_id), None)
@@ -171,16 +214,20 @@ class ApprovalCenter:
         if d in ("allow_always", "allow_global") and risk == "danger":
             # 危险工具只允许「这一次」：run_shell 的参数由模型决定，按工具名
             # 永久放行等于把任意命令都交出去。降级为单次 allow，不落白名单。
+            self._audit(session_id, tool_call_id, tool_name, risk, "allow_once_downgraded", timeout)
             return "allow"
         if d == "allow_always":
             self._always.setdefault(session_id, set()).add(tool_name)
             self._persist()
+            self._audit(session_id, tool_call_id, tool_name, risk, "allow_session", timeout)
             return "allow"
         if d == "allow_global":
             self._global.add(tool_name)
             self._persist()
+            self._audit(session_id, tool_call_id, tool_name, risk, "allow_global", timeout)
             return "allow"
         if d == "allow_once":
+            self._audit(session_id, tool_call_id, tool_name, risk, "allow_once", timeout)
             return "allow"
         if d == "deny_always":
             # 黑名单是全局的（拒绝是收敛方向）；同时清掉可能存在的放行记录
@@ -188,7 +235,9 @@ class ApprovalCenter:
             self._global.discard(tool_name)
             self._always.get(session_id, set()).discard(tool_name)
             self._persist()
+            self._audit(session_id, tool_call_id, tool_name, risk, "deny_always", timeout)
             return "deny"
+        self._audit(session_id, tool_call_id, tool_name, risk, "deny_once", timeout)
         return "deny"
 
     def pending(self) -> list[dict]:

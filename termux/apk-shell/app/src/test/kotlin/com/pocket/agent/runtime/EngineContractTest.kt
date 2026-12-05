@@ -320,7 +320,8 @@ class EngineContractTest {
         val tools = JSONObject(get("/api/tools").body).optJSONArray("tools")!!
         val names = (0 until tools.length()).map { tools.getJSONObject(it).optString("name") }
         for (t in listOf("get_battery", "get_clipboard", "set_clipboard", "send_notification",
-                "kb_add", "kb_search", "read_url", "tts_speak", "list_sensors", "run_shell")) {
+                "kb_add", "kb_search", "read_url", "tts_speak", "list_sensors", "run_shell",
+                "qwen_code", "subagent")) {
             assertTrue("缺少工具 $t", t in names)
         }
     }
@@ -631,6 +632,87 @@ class EngineContractTest {
             .handler(JSONObject().put("path", "notes.txt").put("content", "改过了"), env)
         assertTrue("普通写入应成功：$w", w.optBoolean("ok"))
         assertEquals("改过了", java.io.File(context.filesDir, "notes.txt").readText())
+    }
+
+    @Test
+    fun `工作区工具补齐 edit glob grep todo`() {
+        bootstrap()
+        val env = com.pocket.agent.tools.DeviceEnv(context, store, "")
+        fun call(name: String, args: JSONObject): JSONObject {
+            val tool = com.pocket.agent.tools.ToolRegistry.byName(name)!!
+            return try { tool.handler(args, env) }
+            catch (e: com.pocket.agent.tools.ToolAbort) { e.result }
+        }
+
+        val w = call("write_file", JSONObject().put("path", "src/Demo.kt")
+            .put("content", "class Demo { val n = 1 }"))
+        assertTrue("写入应成功：$w", w.optBoolean("ok"))
+
+        val e = call("edit_file", JSONObject().put("path", "src/Demo.kt")
+            .put("old_string", "val n = 1").put("new_string", "val n = 2"))
+        assertTrue("精确替换应成功：$e", e.optBoolean("ok"))
+        assertEquals(1, e.optInt("replacements"))
+        assertEquals("class Demo { val n = 2 }", java.io.File(context.filesDir, "src/Demo.kt").readText())
+
+        val miss = call("edit_file", JSONObject().put("path", "src/Demo.kt")
+            .put("old_string", "不存在").put("new_string", "x"))
+        assertTrue("未命中必须结构化报错：$miss", miss.has("error"))
+
+        val g = call("glob", JSONObject().put("pattern", "**/*.kt").put("path", "."))
+        val paths = (0 until g.optJSONArray("matches").length())
+            .map { g.getJSONArray("matches").getJSONObject(it).optString("path") }
+        assertTrue("glob 应找到 Demo.kt：$paths", paths.any { it.endsWith("Demo.kt") })
+
+        val s = call("grep", JSONObject().put("query", "val n = 2").put("path", "."))
+        assertTrue("grep 应命中：$s", s.optJSONArray("results").length() > 0)
+
+        call("todo_write", JSONObject().put("todos", JSONArray().put(
+            JSONObject().put("content", "检查工作区工具").put("status", "pending"))))
+        val t = call("todo_read", JSONObject())
+        assertEquals(1, t.optInt("count"))
+    }
+
+    @Test
+    fun `工作区 Git 工具 status diff log commit`() {
+        bootstrap()
+        val env = com.pocket.agent.tools.DeviceEnv(context, store, "")
+        fun call(name: String, args: JSONObject): JSONObject {
+            val tool = com.pocket.agent.tools.ToolRegistry.byName(name)!!
+            return try { tool.handler(args, env) }
+            catch (e: com.pocket.agent.tools.ToolAbort) { e.result }
+        }
+        val repoName = "repo-${System.nanoTime()}"
+        java.io.File(context.filesDir, repoName).apply { mkdirs() }
+        NativeWorkspace(context).gitInit(repoName)
+
+        call("write_file", JSONObject().put("path", "$repoName/a.txt").put("content", "one\n"))
+        val commit = call("git_commit", JSONObject().put("cwd", repoName).put("message", "init"))
+        assertTrue("首次提交应成功：$commit", commit.optBoolean("ok"))
+
+        val log = call("git_log", JSONObject().put("cwd", repoName))
+        assertEquals("init 会先写一个 .gitignore 初始提交，再提交业务改动", 2, log.optInt("count"))
+        assertEquals("init", log.getJSONArray("commits").getJSONObject(0).optString("message"))
+
+        call("write_file", JSONObject().put("path", "$repoName/a.txt").put("content", "one\ntwo\n"))
+        val diff = call("git_diff", JSONObject().put("cwd", repoName))
+        assertTrue("diff 应包含新增行：$diff", diff.optString("diff").contains("+two"))
+
+        val status = call("git_status", JSONObject().put("cwd", repoName))
+        assertTrue("status 应可用：$status", status.optBoolean("available"))
+        assertFalse("提交后改文件应不干净", status.optBoolean("clean"))
+    }
+
+    @Test
+    fun `Android 10+ set_wifi 返回明确不可用而不崩溃`() {
+        bootstrap()
+        val env = com.pocket.agent.tools.DeviceEnv(context, store, "")
+        val tool = com.pocket.agent.tools.ToolRegistry.byName("set_wifi")!!
+        val r = try {
+            tool.handler(JSONObject().put("enabled", true), env)
+        } catch (e: com.pocket.agent.tools.ToolAbort) {
+            e.result
+        }
+        assertEquals("capability_unavailable", r.optString("error_code"))
     }
 
     // ---------- 上下文预算（1.6：工具结果不该把长会话撑爆） ----------

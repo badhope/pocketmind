@@ -6,6 +6,7 @@ import com.pocket.agent.agent.ApprovalCenter
 import com.pocket.agent.data.SettingsStore
 import com.pocket.agent.data.Store
 import com.pocket.agent.llm.LlmClient
+import com.pocket.agent.skills.SkillRegistry
 import com.pocket.agent.tools.DeviceEnv
 import com.pocket.agent.tools.ToolRegistry
 import org.json.JSONArray
@@ -16,8 +17,8 @@ import org.json.JSONObject
  *
  * 范围声明（写入 /api/diagnostics，不伪迁移）：
  *  - 已实现：健康/设置/会话/消息/聊天 SSE/审批/工具/知识库/导出导入/统计/诊断；
- *  - 显式降级：jobs/recipes（原生引擎 v1 无调度器，返回空集）、
- *    undo（原生文件工具不做 checkpoint）、skills（v1 无技能目录）。
+ *  - 已实现：工作区 REST（文件/搜索/命令/变更/任务/Git/PRoot），终端 PTY 仍降级；
+ *  - 显式降级：skills 由 AgentLoop 注入的真实技能目录提供；PTY 需 HTTP Upgrade，当前不可用。
  */
 class ApiRouter(
     private val context: Context,
@@ -28,10 +29,14 @@ class ApiRouter(
     private val engine: () -> NativeEngine?,
     /** 定时任务调度器；单测里可传一个不碰 AlarmManager 的实例。 */
     private val scheduler: NativeScheduler = NativeScheduler(context, store, agent),
+    /** 原生技能目录；与 AgentLoop 共用同一个实例。 */
+    private val skills: SkillRegistry? = null,
 ) : NativeEngine.Handler {
 
     private val startedAt = System.currentTimeMillis()
     @Volatile private var requestCount = 0
+    /** 工作区能力复用 NativeWorkspace；懒加载，避免不打开工作区也初始化 Git/JGit。 */
+    private val workspaceApi by lazy { NativeWorkspaceApi(context) }
 
     override fun handle(ex: Exchange) {
         requestCount += 1
@@ -100,12 +105,20 @@ class ApiRouter(
 
     private fun routeApi(ex: Exchange, path: String) {
         when {
+            path == "/api/workspace" || path.startsWith("/api/workspace/") ->
+                workspaceApi.handle(ex, path)
             path == "/api/health" && ex.method == "GET" -> health(ex)
             path == "/api/native/status" && ex.method == "GET" -> status(ex)
             path == "/api/settings" && ex.method == "GET" ->
                 ex.respond(200, JSON, settings.snapshot().toString())
-            path == "/api/settings" && ex.method == "PUT" ->
-                ex.respond(200, JSON, settings.save(bodyJson(ex)).toString())
+            path == "/api/settings" && ex.method == "PUT" -> {
+                val saved = settings.save(bodyJson(ex))
+                ex.respond(200, JSON, saved.toString())
+                // MCP 配置变更后台生效；不阻塞保存响应，也不假装已连接。
+                Thread {
+                    runCatching { McpManager.refresh(settings, context) }
+                }.start()
+            }
             path == "/api/providers" && ex.method == "GET" ->
                 ex.respond(200, JSON, "{\"providers\":${SettingsStore.PROVIDERS.trimIndent()}}")
             path == "/api/llm/test" && ex.method == "POST" -> llmTest(ex)
@@ -154,7 +167,9 @@ class ApiRouter(
                 ex.respond(200, JSON, JSONObject().put("ok", store.kbDelete(id)).put("id", id).toString())
             }
             path == "/api/skills" && ex.method == "GET" ->
-                ex.respond(200, JSON, "{\"skills\":[],\"dir\":\"\"}")
+                ex.respond(200, JSON, JSONObject().put("skills", skills?.listJson() ?: JSONArray())
+                    .put("dir", skills?.root?.absolutePath ?: "").toString())
+            path == "/api/mcp" && ex.method == "GET" -> ex.respond(200, JSON, McpManager.snapshot().toString())
             path == "/api/stats" && ex.method == "GET" -> stats(ex)
             path == "/api/metrics" && ex.method == "GET" ->
                 ex.respond(200, "text/plain; charset=utf-8", metricsText())
@@ -379,6 +394,9 @@ class ApiRouter(
                     .put("scheduler", "ok")
                     .put("scheduler_exact", if (scheduler.canScheduleExact()) "ok" else "inexact")
                     .put("undo", "ok")
+                    .put("workspace", "ok")
+                    .put("skills", if (skills?.list()?.isNotEmpty() == true) "ok" else "empty")
+                    .put("mcp", "${McpManager.snapshot().optInt("count")} tools")
                     // 如实报告凭据落盘是加密还是明文，不粉饰
                     .put("secret_storage",
                         if (com.pocket.agent.data.SecretsVault.isAvailable()) "keystore-encrypted"

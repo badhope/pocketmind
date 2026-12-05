@@ -2,6 +2,7 @@ package com.pocket.agent.runtime
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.pocket.agent.agent.AgentLoop
 import com.pocket.agent.data.Store
 import com.pocket.agent.skills.SkillRegistry
 import com.pocket.agent.tools.DeviceEnv
@@ -77,6 +78,9 @@ class SkillRegistryTest {
     @Test
     fun `read_skill 工具返回正文与可读技能列表`() {
         skill("demo", "---\nname: demo\ndescription: 演示\n---\n按这三步做")
+        // read_skill 依赖运行期 SkillRegistry，由 AgentLoop 装配（与生产同一条路径）。
+        AgentLoop(Store(context), com.pocket.agent.data.SettingsStore(context),
+            com.pocket.agent.agent.ApprovalCenter(context), SkillRegistry(root))
         val tool = ToolRegistry.byName("read_skill")
         assertNotNull("应注册 read_skill 工具", tool)
         val env = DeviceEnv(context, Store(context), "skill-test")

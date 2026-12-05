@@ -35,20 +35,31 @@ object ApiContract {
     const val PROVIDERS = "/api/providers"
     const val LLM_TEST = "/api/llm/test"
     const val PROFILE = "/api/memory/profile"
+    const val MCP = "/api/mcp"
+    const val WORKSPACE_INFO = "/api/workspace/info"
+    const val WORKSPACE_TREE = "/api/workspace/tree"
+    const val WORKSPACE_FILE = "/api/workspace/file"
+    const val WORKSPACE_EXEC = "/api/workspace/exec"
+    const val WORKSPACE_CHANGES = "/api/workspace/changes"
+    const val WORKSPACE_TASKS = "/api/workspace/tasks"
+    const val WORKSPACE_GIT = "/api/workspace/git/status"
+    const val WORKSPACE_PROOT = "/api/workspace/proot"
     const val SSE_CONTENT_TYPE = "text/event-stream"
 
     /** 原生引擎真实实现并返回业务数据的端点。 */
     val implemented = setOf(
         HEALTH, STATUS, CHAT, TOOLS, EXPORT, IMPORT, SETTINGS, SESSIONS, SEARCH, COMPACT,
         APPROVAL, APPROVALS, JOBS, JOB_RUN, RECIPES, UNDO, STOP, KB, SKILLS, STATS,
-        METRICS, DIAGNOSTICS, PROVIDERS, LLM_TEST, PROFILE,
+        METRICS, DIAGNOSTICS, PROVIDERS, LLM_TEST, PROFILE, MCP,
+        WORKSPACE_INFO, WORKSPACE_TREE, WORKSPACE_FILE, WORKSPACE_EXEC,
+        WORKSPACE_CHANGES, WORKSPACE_TASKS, WORKSPACE_GIT, WORKSPACE_PROOT,
     )
 
     /**
      * 只在 Python（Termux）运行时存在的端点：原生引擎对它们返回 503。
      * 列在这里是为了区分「尚未实现」与「不打算实现」。
      */
-    val pythonOnly = setOf("/api/mcp", "/api/memory", "/api/memory/search", "/api/memory/reset")
+    val pythonOnly = setOf("/api/memory", "/api/memory/search", "/api/memory/reset")
 
     val events = setOf("session", "text", "thinking", "tool_start", "tool_update", "approval", "plan", "todo", "queued", "error", "done")
 }

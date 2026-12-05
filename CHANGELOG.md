@@ -9,6 +9,70 @@ Release mechanics are documented in [docs/VERSIONING.md](docs/VERSIONING.md).
 > Entries from 1.2.1 onward are written in English. Entries for 1.2.0 and earlier
 > are preserved verbatim in their original language as a historical record.
 
+## [1.9.5] - 2026-12-05
+
+### Changed
+
+- **One file path policy on Android**: `read_file`, `list_dir`, `write_file`,
+  `delete_file` and `download_file` now all go through `NativeWorkspace`. The
+  duplicate `safeFile` / `backupForUndo` helpers and their second deny list are
+  gone; `_ckpt` is emitted by `WorkspaceChanges` so the existing undo UI keeps
+  working without a parallel checkpoint system.
+- **Tool result recording in one place**: the Python agent loop records
+  invalid-argument, repeated-call, denied and normal results through a single
+  local `finish()` helper instead of four copy-pasted emit/append/store blocks.
+- **Workspace UI error handling**: `WorkspacePage` uses `runBusy` / `runAction`
+  for busy state, error normalization and cleanup; repeated try/catch/finally
+  blocks were removed across Git, Proot, conflict and file operations.
+
+## [1.9.4] - 2026-12-05
+
+### Added
+
+- **Native workspace tool surface**: `edit_file`, `glob`, `grep`, `todo_read`,
+  `git_status`, `git_diff`, `git_log` and `git_commit` are now registered as
+  native tools. They reuse `NativeWorkspace` / `NativeGit` instead of adding a
+  second file or Git implementation.
+- **Precise edits and glob**: `NativeWorkspace.edit()` performs literal
+  old/new replacement with ambiguity protection, backups and a compact diff;
+  `glob()` uses the JDK `PathMatcher` and the same hidden-file deny list as the
+  workspace UI. `set_wifi` now fails closed with `capability_unavailable` on
+  Android 10+ instead of silently pretending the toggle worked.
+
+### Changed
+
+- **MCP client de-duplicated**: `agentd/mcp_client.py` is now a thin
+  `MCPClientHub` over the existing official-SDK `ClientSession` wrapper. It only handles multi-server
+  routing, `<server>.<tool>` prefixes, result normalization and status; the
+  hand-written transport lifecycle and deprecated wrapper are gone. Legacy
+  `server.mcp` configs now use the same Hub instead of a second MCP lifecycle.
+- **Native Git diff/log**: `NativeGit` uses JGit `DiffFormatter` with a working
+  tree iterator (so unstaged files do not need to be in the object database)
+  and `RevWalk` for recent commits.
+
+## [1.9.3] - 2026-12-05
+
+### Fixed
+
+- **Native 1.9 modules now assembled**: workspace REST (`/api/workspace/*`),
+  Skills (`/api/skills` + `read_skill`) and MCP (`GET /api/mcp` + save-time
+  refresh) were implemented but never wired into the Android runtime. The
+  frontend workspace tab no longer 404s and skill/MCP lists are real.
+- **Native harness**: added `TurnGuard` (turn wall clock + repeated tool-call
+  guard), reject malformed tool JSON instead of executing with `{}`, and clamp
+  `agent` settings in `SettingsStore`.
+- **Approval audit parity**: Python now persists approval decisions to
+  `approval_audit.jsonl` and exposes `GET /api/approvals/audit`, matching the
+  native runtime.
+- **Single-source version gate**: checks root `VERSION`, `main.py`,
+  `package.json`, Gradle version name/code and latest CHANGELOG entry; version
+  code must equal `major*100 + minor*10 + patch`.
+- **Repository identity**: public docs, setup page and release scripts now point
+  only to GitHub `badhope/pocketmind`, Gitee and GitCode.
+- **Frontend loading**: CodeMirror editor is lazy-loaded; the workspace page
+  chunk drops from 444 KB to 36.5 KB. Stale APK web assets are removed by using
+  Gradle `Sync` instead of `Copy`.
+
 ## [1.9.2] - 2026-11-25
 
 ### Fixed

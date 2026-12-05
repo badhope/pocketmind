@@ -629,10 +629,6 @@ export const resolveWorkspaceConflictBlocks = (
   api.post<{ ok: boolean; path: string; remaining: string[]; state: WorkspaceGitStatus }>(
     "/api/workspace/git/conflicts/blocks/resolve", { cwd, path, choices }
   );
-export const applyWorkspacePatch = (cwd: string, patch: string, dryRun = true) =>
-  api.post<{ ok: boolean; dry_run: boolean; state?: WorkspaceGitStatus }>("/api/workspace/patch", {
-    cwd, patch, dry_run: dryRun,
-  });
 export const getWorkspaceChanges = (limit = 50, includeUndone = false) =>
   api.get<{ items: WorkspaceChange[] }>(
     `/api/workspace/changes?limit=${limit}&include_undone=${includeUndone ? "true" : "false"}`
@@ -650,8 +646,6 @@ export const startWorkspaceTask = (command: string, cwd: string, timeout = 300) 
   api.post<WorkspaceTask & { ok: boolean }>("/api/workspace/tasks", { command, cwd, timeout });
 export const getWorkspaceTasks = (limit = 20) =>
   api.get<{ items: WorkspaceTask[] }>(`/api/workspace/tasks?limit=${limit}`);
-export const getWorkspaceTask = (taskId: string) =>
-  api.get<WorkspaceTask>(`/api/workspace/tasks/${encodeURIComponent(taskId)}`);
 export const cancelWorkspaceTask = (taskId: string) =>
   api.post<{ ok?: boolean; id?: string; status?: string; error?: string }>(
     `/api/workspace/tasks/${encodeURIComponent(taskId)}/cancel`

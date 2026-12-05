@@ -15,7 +15,9 @@ if (!versionNameValue || !versionCodeValue) {
 // 前端构建产物 → APK assets：原生引擎直接服务 React dist（手机端零 Node）。
 // 每次构建前同步，保证 APK 里的页面与仓库提交的 dist 一致。
 def webDistDir = file("$rootDir/../../agentd/web/dist")
-tasks.register('syncWebDist', Copy) {
+// Sync 而不是 Copy：前端每次构建都会换 hash 文件名，Copy 只增不删，
+// APK assets 会越积越多（旧 bundle 永远打不进页面却占体积）。
+tasks.register('syncWebDist', Sync) {
     from webDistDir
     into file('src/main/assets/web')
 }
@@ -53,7 +55,7 @@ android {
         resValue "string", "agentd_host", "127.0.0.1"
         resValue "string", "agentd_protocol", "http"
         // 一键部署的默认仓库地址：只在这里改，Java 与引导页都读同一个值
-        resValue "string", "repo_url", "https://github.com/X33834/pocketmind.git"
+        resValue "string", "repo_url", "https://github.com/badhope/pocketmind.git"
     }
 
     signingConfigs {

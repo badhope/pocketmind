@@ -4,6 +4,8 @@ import org.eclipse.jgit.api.Git
 import org.eclipse.jgit.api.MergeCommand
 import org.eclipse.jgit.api.ResetCommand
 import org.eclipse.jgit.diff.DiffAlgorithm
+import org.eclipse.jgit.diff.DiffEntry
+import org.eclipse.jgit.diff.DiffFormatter
 import org.eclipse.jgit.diff.Edit
 import org.eclipse.jgit.diff.HistogramDiff
 import org.eclipse.jgit.diff.RawText
@@ -18,10 +20,13 @@ import org.eclipse.jgit.lib.RefUpdate
 import org.eclipse.jgit.lib.Repository
 import org.eclipse.jgit.lib.RepositoryState
 import org.eclipse.jgit.revwalk.RevWalk
+import org.eclipse.jgit.treewalk.CanonicalTreeParser
+import org.eclipse.jgit.treewalk.FileTreeIterator
 import org.eclipse.jgit.treewalk.TreeWalk
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
 
 /**
@@ -163,6 +168,62 @@ class NativeGit(private val root: File) {
                 .put("conflicts", JSONArray(conflicts))
                 .put("diffstat", "")
                 .put("message", if (merging) "合并进行中" else "")
+        }
+    }
+
+    /** 工作区 diff（默认 HEAD vs 工作树；staged=true 看 HEAD vs index）。 */
+    fun diff(cwd: File, staged: Boolean, maxChars: Int = 60000): JSONObject {
+        val dir = checkedDir(cwd)
+        val git = open(dir)
+        return git.use {
+            val repo = it.repository
+            val out = ByteArrayOutputStream()
+            var count = 0
+            DiffFormatter(out).use { fmt ->
+                fmt.setRepository(repo)
+                fmt.setContext(3)
+                if (staged) {
+                    val entries: List<DiffEntry> = it.diff().setCached(true).call()
+                    count = entries.size
+                    fmt.format(entries)
+                } else {
+                    // 工作树不是对象库：老侧用 HEAD tree parser，新侧用 FileTreeIterator，
+                    // 否则 format(DiffEntry) 会去对象库里找尚未入库的工作树 blob。
+                    val head = repo.resolve(Constants.HEAD)
+                    if (head != null) RevWalk(repo).use { walk ->
+                        val old = CanonicalTreeParser()
+                        repo.newObjectReader().use { reader -> old.reset(reader, walk.parseCommit(head).tree) }
+                        fmt.format(old, FileTreeIterator(repo))
+                        count = it.diff().call().size
+                    }
+                }
+            }
+            val text = out.toString(StandardCharsets.UTF_8.name())
+            JSONObject().put("available", true)
+                .put("diff", text.take(maxChars.coerceIn(1000, 200000)))
+                .put("truncated", text.length > maxChars)
+                .put("files", count)
+        }
+    }
+
+    /** 最近提交：给模型一条低成本的“这个仓库发生过什么”上下文。 */
+    fun log(cwd: File, limit: Int = 20): JSONObject {
+        val dir = checkedDir(cwd)
+        val git = open(dir)
+        return git.use {
+            val commits = it.log().setMaxCount(limit.coerceIn(1, 100)).call()
+            val arr = JSONArray()
+            for (c in commits) {
+                arr.put(JSONObject()
+                    .put("sha", c.name)
+                    .put("short", c.name.take(7))
+                    .put("message", c.shortMessage)
+                    .put("author", c.authorIdent.name)
+                    .put("email", c.authorIdent.emailAddress)
+                    .put("time", c.commitTime)
+                    .put("parents", c.parentCount))
+            }
+            JSONObject().put("available", true).put("commits", arr).put("count", arr.length())
         }
     }
 

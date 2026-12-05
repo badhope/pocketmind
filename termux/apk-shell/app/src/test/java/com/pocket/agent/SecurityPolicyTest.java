@@ -65,7 +65,7 @@ public class SecurityPolicyTest {
 
     @Test
     public void acceptsNormalRepoUrls() {
-        assertTrue(SecurityPolicy.isSafeRepoUrl("https://github.com/X33834/pocketmind.git"));
+        assertTrue(SecurityPolicy.isSafeRepoUrl("https://github.com/badhope/pocketmind.git"));
         assertTrue(SecurityPolicy.isSafeRepoUrl("https://gitcode.com/badhope/pocketmind.git"));
         assertTrue(SecurityPolicy.isSafeRepoUrl(
                 "http://127.0.0.1:8080/repo.git"));

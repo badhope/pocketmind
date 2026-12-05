@@ -8,6 +8,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
+import org.junit.Assume
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -51,6 +52,10 @@ class NativeWorkspaceTest {
 
     @Test
     fun `Alpine rootfs 可从 assets 解压`() {
+        // rootfs 是可选资产（scripts/fetch-dev-rootfs.sh 才拉 123MB 大包）。
+        // 未打包时应显式 skip，而不是把“仓库没带二进制资产”误报成解压逻辑坏了。
+        val hasRootfs = context.assets.list("proot")?.any { it.startsWith("alpine-") } == true
+        Assume.assumeTrue("rootfs 资产未打包，跳过解压测试", hasRootfs)
         val root = NativeProot.rootfs(context)
         assertNotNull(NativeProot.lastError, root)
         assertNotNull(root)

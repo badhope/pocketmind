@@ -260,6 +260,10 @@ async def test_approval_scope():
         await gate3
         check("旧全局白名单中的危险工具仍需逐次确认", pending)
 
+        decisions = {r.get("decision") for r in center.audit(10)}
+        check("审批审计落盘且含实际结论",
+              {"deny_always", "allow_once_downgraded", "allow_once"} <= decisions, str(decisions))
+
         class AutoSettings:
             def permission_mode(self):
                 return "auto"

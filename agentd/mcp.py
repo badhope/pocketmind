@@ -86,23 +86,30 @@ def mcp_tool_risk(annotations) -> str:
 class MCPClient:
     """连接一个 stdio MCP 服务器（官方 SDK 管理子进程 + JSON-RPC 会话）。"""
 
-    def __init__(self, name: str, command: str, args: list[str] | None = None, timeout: float = 20.0):
+    def __init__(self, name: str, command: str, args: list[str] | None = None,
+                 timeout: float = 20.0, env: dict[str, str] | None = None):
         self.name = name
         self.command = command
         self.args = args or []
         self.timeout = timeout
+        # MCP Server 的凭据/开关走 env，不塞进命令行，避免出现在 ps 输出里
+        self.env = env or {}
         self.tools: list[str] = []  # 由 main.py 连接成功后回填
         # AsyncExitStack 负责长期持有 stdio_client 与 ClientSession 两个异步上下文，
         # 使连接在整个应用生命周期内保持打开，而不是每次调用都重连。
         self._stack: AsyncExitStack | None = None
         self._session: Any = None  # ClientSession，connect() 成功后回填；SDK 存根缺陷，Any 规避
 
+    @property
+    def connected(self) -> bool:
+        return self._session is not None
+
     async def connect(self) -> list[dict]:
         """启动子进程并完成 initialize 握手；返回 tools/list 结果（dict 形状）。"""
         from mcp import ClientSession
         from mcp.client.stdio import StdioServerParameters, stdio_client
 
-        params = StdioServerParameters(command=self.command, args=list(self.args))
+        params = StdioServerParameters(command=self.command, args=list(self.args), env=self.env or None)
         self._stack = AsyncExitStack()
         read, write = await self._stack.enter_async_context(stdio_client(params))
         # mcp SDK 存根缺陷：ClientSession.__aenter__ 实际返回自身（ClientSession），

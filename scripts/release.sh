@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 发布一个版本：门禁 → 打 tag → 推 5 个远程 → 在 5 个平台建 Release。
+# 发布一个版本：门禁 → 打 tag → 推三个平台 → 在三个平台建 Release。
 #
 # 用法：
 #   bash scripts/release.sh 1.2.0              # 从当前 HEAD 发布
@@ -8,11 +8,10 @@
 # 前置：
 #   - 门禁全绿（脚本默认先跑 `bash tests/run_all.sh --allow-dirty-dist`；SKIP_GATE=1 跳过）
 #   - 凭据来自本机库：`eval "$(python ~/.zcode/secrets/accounts_cli.py env)"`
-#     需要 GH_X33834_TOKEN / GH_MORNINGSTAR_TOKEN / GH_BADHOPE_TOKEN / GITEE_TOKEN / GITCODE_TOKEN
+#     需要 GH_BADHOPE_TOKEN / GITEE_TOKEN / GITCODE_TOKEN
 #
-# 为什么不用 gh CLI 建 Release：gh 只能以「当前登录的那一个账号」身份调用 API，
-# 而本项目要往三个不同 GitHub 账号的仓库发 Release（实测 gh 会对非当前账号返回 404）。
-# 这里按仓库显式选 token，走 REST API。
+# GitHub 只发 badhope/pocketmind 一个仓库；Gitee / GitCode 是镜像。
+# 不用 gh CLI：它只能以当前登录账号调用 API，无法稳定对多平台发布。
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
@@ -43,6 +42,14 @@ if [ -n "$(git status --porcelain | grep -v '^?? ' || true)" ]; then
 fi
 
 echo ""
+echo "== 校验版本 =="
+python3 tests/check_version.py || { echo "版本门禁未通过，终止发布" >&2; exit 1; }
+if [ "$(cat VERSION)" != "$VERSION" ]; then
+  echo "参数版本 $VERSION 与 VERSION 文件 $(cat VERSION) 不一致" >&2
+  exit 2
+fi
+
+echo ""
 echo "== 打 tag $TAG =="
 if git rev-parse "$TAG" >/dev/null 2>&1; then
   echo "  $TAG 已存在，跳过创建（要移动 tag 请手工 git tag -f 后重跑）"
@@ -55,7 +62,7 @@ else
 fi
 
 echo ""
-echo "== 推送 main + tags 到 5 个远程 =="
+echo "== 推送 main + tags 到三个平台 =="
 if [ "$DRY" = 1 ]; then
   bash scripts/sync-remotes.sh --tags --dry-run
 else
@@ -63,7 +70,7 @@ else
 fi
 
 if [ "$DRY" = 0 ]; then
-  for v in GH_X33834_TOKEN GH_MORNINGSTAR_TOKEN GH_BADHOPE_TOKEN GITEE_TOKEN GITCODE_TOKEN; do
+  for v in GH_BADHOPE_TOKEN GITEE_TOKEN GITCODE_TOKEN; do
     if [ -z "$(eval "printf '%s' \"\${$v:-}\"")" ]; then
       echo "缺少环境变量 $v —— 先执行：eval \"\$(python ~/.zcode/secrets/accounts_cli.py env)\"" >&2
       exit 2
@@ -77,7 +84,7 @@ BODY_FILE="$(mktemp)"
 {
   echo "## PocketMind $TAG — 口袋智灵"
   echo ""
-  echo "**一台手机上的常驻 Agent：41 个工具、服务端强制审批、数据不出设备。**"
+  echo "**一台手机上的常驻 Agent：服务端强制审批、数据不出设备。**"
   echo ""
   echo "- 演示：[docs/demo/pocketmind-demo.mp4](docs/demo/pocketmind-demo.mp4) · 官网：https://badhope.github.io/pocketmind/"
   echo "- 安装：\`bash termux/install.sh && bash termux/start.sh\`"
@@ -85,7 +92,6 @@ BODY_FILE="$(mktemp)"
   echo ""
   echo "---"
   echo ""
-  # 取 CHANGELOG 里本版本的段落（不含下一个版本标题）
   python - "$VERSION" > "$BODY_FILE.changelog" <<'PY'
 import re
 import sys
@@ -105,7 +111,7 @@ PY
 
 if [ "$DRY" = 1 ]; then
   echo "  [dry-run] 将用 REST API 在以下平台创建 Release："
-  echo "    GitHub  X33834/pocketmind / Morningstar202604/pocketmind / badhope/pocketmind"
+  echo "    GitHub  badhope/pocketmind"
   echo "    Gitee   badhope/pocketmind"
   echo "    GitCode badhope/pocketmind"
   echo "  [dry-run] Release 正文预览（前 12 行）："
@@ -115,7 +121,7 @@ if [ "$DRY" = 1 ]; then
 fi
 
 python - "$VERSION" "$BODY_FILE" <<'PY'
-"""按仓库显式选 token 创建 Release（GitHub ×3 + Gitee + GitCode）。"""
+"""按平台显式选 token 创建 Release（GitHub badhope + Gitee + GitCode）。"""
 import json
 import os
 import sys
@@ -129,11 +135,11 @@ tag = f"v{version}"
 title = f"PocketMind {tag} — 口袋智灵"
 
 
-def http(method: str, url: str, token: str, payload: dict | None = None, auth: str = "bearer"):
+def http(method: str, url: str, token: str, payload: dict | None = None):
     data = json.dumps(payload).encode() if payload is not None else None
     headers = {"User-Agent": "pocketmind-release", "Accept": "application/vnd.github+json"}
     if token:
-        headers["Authorization"] = f"Bearer {token}" if auth == "bearer" else ""
+        headers["Authorization"] = f"Bearer {token}"
     if data:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, method=method, data=data, headers=headers)
@@ -146,32 +152,28 @@ def http(method: str, url: str, token: str, payload: dict | None = None, auth: s
 
 
 ok = True
-for repo, env_name in (
-    ("X33834/pocketmind", "GH_X33834_TOKEN"),
-    ("Morningstar202604/pocketmind", "GH_MORNINGSTAR_TOKEN"),
-    ("badhope/pocketmind", "GH_BADHOPE_TOKEN"),
-):
-    token = os.environ.get(env_name, "")
-    status, body = http(
-        "POST",
-        f"https://api.github.com/repos/{repo}/releases",
-        token,
-        {
-            "tag_name": tag,
-            "name": title,
-            "body": notes,
-            "draft": False,
-            "prerelease": False,
-            "make_latest": "true",
-        },
-    )
-    if status == 201:
-        print(f"  GitHub {repo}: 已创建 {body.get('html_url', '')}")
-    elif status == 422:
-        print(f"  GitHub {repo}: 已存在，跳过")
-    else:
-        print(f"  GitHub {repo}: 失败 {status} {body}")
-        ok = False
+repo = "badhope/pocketmind"
+token = os.environ.get("GH_BADHOPE_TOKEN", "")
+status, body = http(
+    "POST",
+    f"https://api.github.com/repos/{repo}/releases",
+    token,
+    {
+        "tag_name": tag,
+        "name": title,
+        "body": notes,
+        "draft": False,
+        "prerelease": False,
+        "make_latest": "true",
+    },
+)
+if status == 201:
+    print(f"  GitHub {repo}: 已创建 {body.get('html_url', '')}")
+elif status == 422:
+    print(f"  GitHub {repo}: 已存在，跳过")
+else:
+    print(f"  GitHub {repo}: 失败 {status} {body}")
+    ok = False
 
 # Gitee：access_token 走查询参数
 gitee_token = os.environ.get("GITEE_TOKEN", "")

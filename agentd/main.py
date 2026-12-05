@@ -32,7 +32,7 @@ from sse_starlette.sse import EventSourceResponse, ServerSentEvent
 from .agent import Agent
 from .approval import ApprovalCenter
 from .config import PRESETS, Settings, mask_key
-from .mcp import MCPClient, mcp_tool_risk
+from .mcp import mcp_tool_risk
 from .memory import Store
 from .notify import notify
 from .profile_memory import ProfileMemory
@@ -50,7 +50,7 @@ def _sse_event(ev: dict) -> ServerSentEvent:
     return ServerSentEvent(data=json.dumps(ev, ensure_ascii=False), sep="\n")
 
 
-VERSION = "1.6.2"
+VERSION = "1.9.5"
 APP_NAME = "口袋智灵"
 
 # 导出格式版本（/api/export 的 format_version 字段）。
@@ -314,7 +314,7 @@ def create_app() -> FastAPI:
     # 同时注册到模块全局（供 /api/health 探活）
     global _scheduler
     _scheduler = scheduler_svc
-    mcp_clients: list[MCPClient] = []
+    mcp_hub = None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -323,6 +323,7 @@ def create_app() -> FastAPI:
         启动顺序：异步存储建连 → 恢复定时任务调度 → 接入 MCP 服务器；
         关闭顺序：停调度 → 断 MCP → 关异步存储。
         """
+        nonlocal mcp_hub
         await store.start()  # P1-5：异步引擎建连 + WAL + 建表/回填
         # 按 memory.retention_days 清理过期记忆/消息（0 = 永久保留）
         try:
@@ -369,69 +370,34 @@ def create_app() -> FastAPI:
         set_shared(cs)
         _load_recipes()  # 读入预设配方（内存缓存，避免路由内阻塞读文件）
         scheduler_svc.start()
-        # P1：MCP 服务器可选接入（mock 模式不连，保持演示环境纯净）
-        if not MOCK:
-            mcp_configs = settings_mgr.get().get("server", {}).get("mcp", []) or []
-            for cfg in mcp_configs:
-                if not isinstance(cfg, dict) or not cfg.get("command"):
-                    continue
-                client = MCPClient(
-                    str(cfg.get("name", "mcp")).strip() or "mcp",
-                    str(cfg["command"]),
-                    [str(a) for a in cfg.get("args", []) or []],
-                )
-                try:
-                    tools = await client.connect()
-                except Exception:  # noqa: BLE001 —— 连接失败不阻塞启动
-                    await client.close()
-                    continue
-                for t in tools:
-                    tname = str(t.get("name", ""))
-                    if not tname:
-                        continue
-                    full = f"mcp__{client.name}__{tname}"
-
-                    async def _handler(c=client, tn=tname, **args):
-                        return await c.call_tool(tn, args)
-
-                    register(
-                        Tool(
-                            name=full,
-                            description=f"[MCP:{client.name}] {(t.get('description') or tname)[:160]}",
-                            parameters=t.get("inputSchema") or {"type": "object", "properties": {}},
-                            # 风险按 MCP 注解分级：destructiveHint→danger；
-                            # readOnlyHint 不降级（外部声明不可信），最低 write
-                            risk=mcp_tool_risk(t.get("annotations")),
-                            handler=_handler,
-                            summary=f"MCP {client.name} · {tname}",
-                            timeout=60,
-                            group="mcp",
-                        )
-                    )
-                client.tools = [str(t.get("name", "")) for t in tools if t.get("name")]
-                mcp_clients.append(client)
-
-        # ---- MCP Client Hub（让 PocketMind 能调用外部 MCP Server）----
+        # ---- MCP Client Hub：旧 server.mcp 与 mcp_client.servers 共用一条生命周期 ----
         try:
             from .mcp_client import init_mcp_client  # noqa: E402 — 失败时不阻塞启动
-            hub = init_mcp_client(settings_mgr.mcp_client_cfg())
+            legacy: list[dict] = []
+            if not MOCK:
+                for cfg in settings_mgr.get().get("server", {}).get("mcp", []) or []:
+                    if isinstance(cfg, dict) and cfg.get("command"):
+                        legacy.append({**cfg, "name": str(cfg.get("name") or "mcp")})
+            hub = init_mcp_client(settings_mgr.mcp_client_cfg(), legacy)
             if hub is not None:
+                mcp_hub = hub
                 connected = await hub.connect_all()
-                logging.getLogger(__name__).info("MCP 客户端已连接 %d/%d 个外部服务", connected, len(hub._clients))
+                logging.getLogger(__name__).info("MCP 客户端已连接 %d/%d 个外部服务", connected, hub.server_count)
                 # 把外部 MCP Server 的工具注册进工具注册表（统一纳入审批）
                 for tool in await hub.collect_tools():
                     tname = str(tool.get("name", ""))
                     if "." not in tname:
                         continue
-                    server, tool_real = tname.split(".", 1)
+                    server = str(tool.get("server") or tname.split(".", 1)[0])
+                    tool_real = tname.split(".", 1)[1]
                     full = f"mcp__{server}__{tool_real}"
 
-                    async def _mcp_client_handler(server=server, tool_real=tool_real, **kwargs):
+                    async def _mcp_client_handler(server=server, tool_real=tool_real, hub=hub, **kwargs):
                         return await hub.call(f"{server}.{tool_real}", kwargs)
 
                     register(Tool(
                         name=full,
-                        description=f"[MCP Client:{server}] {(tool.get('description') or tool_real)[:160]}",
+                        description=f"[MCP:{server}] {(tool.get('description') or tool_real)[:160]}",
                         parameters=tool.get("input_schema") or {"type": "object", "properties": {}},
                         # 风险按 MCP 注解分级（详见 mcp_tool_risk）：
                         # destructiveHint→danger；readOnlyHint 不降级，外部工具最低 write
@@ -495,11 +461,6 @@ def create_app() -> FastAPI:
             await shutdown_mcp_client()
         except Exception:  # noqa: BLE001
             pass
-        for c in mcp_clients:
-            try:
-                await c.close()
-            except Exception:  # noqa: BLE001
-                pass
         try:
             set_shared(None)
             await cs.close()
@@ -778,6 +739,11 @@ def create_app() -> FastAPI:
         整个过程对用户不可见。前端轮询本端点把卡片补显示出来。
         """
         return {"pending": approval.pending()}
+
+    @app.get("/api/approvals/audit", dependencies=[Depends(check_token)])
+    async def approvals_audit(limit: int = 50):
+        """最近审批结论（旧→新）。与原生 runtime 的 /api/approvals/audit 同形。"""
+        return {"audit": approval.audit(max(1, min(limit, 200)))}
 
     @app.get("/api/approvals", dependencies=[Depends(check_token)])
     async def approvals_list():
@@ -1304,16 +1270,15 @@ def create_app() -> FastAPI:
     @app.get("/api/mcp", dependencies=[Depends(check_token)])
     async def mcp_status():
         cfg = settings_mgr.get().get("server", {}).get("mcp", []) or []
-        return {
-            "configured": cfg,
-            "connected": [
-                {
-                    "name": c.name,
-                    "tools": c.tools if hasattr(c, "tools") and isinstance(c.tools, list) else [],
-                }
-                for c in mcp_clients
-            ],
-        }
+        client_cfg = settings_mgr.mcp_client_cfg().get("servers", []) or []
+        connected = []
+        if mcp_hub is not None:
+            for name in mcp_hub.status():
+                connected.append({
+                    "name": name,
+                    "tools": mcp_hub.tool_names(name),
+                })
+        return {"configured": cfg, "mcp_client": client_cfg, "connected": connected}
 
     @app.get("/api/export", dependencies=[Depends(check_token)])
     async def export_all():

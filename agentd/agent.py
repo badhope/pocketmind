@@ -935,18 +935,21 @@ class Agent:
         preview = preview_tool_call(name, args)
         await emit({"type": "tool_start", "id": tid, "name": name, "input": args, "preview": preview})
 
-        # 参数坏了就**不能执行**。旧实现 json.JSONDecodeError 时回退 {}，然后
-        # 继续调工具——对 write_file 是覆盖成空内容，对 run_shell 可能执行空命令。
-        if args_error:
-            fail_result = {"error": args_error, "error_code": "invalid_arguments"}
-            await emit({"type": "tool_update", "id": tid, "name": name,
-                        "status": "failed", "result": fail_result})
-            limited = _tool_result_limited(json.dumps(fail_result, ensure_ascii=False), self.settings)
+        async def finish(result: dict, status: str, undoable: bool = False) -> None:
+            update = {"type": "tool_update", "id": tid, "name": name,
+                      "status": status, "result": result, "undoable": undoable}
+            await emit(update)
+            limited = _tool_result_limited(json.dumps(result, ensure_ascii=False), self.settings)
             messages.append({"role": "tool", "tool_call_id": tid, "content": limited})
             await self.store.add_message(
                 session_id, "tool", limited,
-                {"tool_call_id": tid, "name": name, "status": "failed"},
+                {"tool_call_id": tid, "name": name, "status": status},
             )
+
+        # 参数坏了就**不能执行**。旧实现 json.JSONDecodeError 时回退 {}，然后
+        # 继续调工具——对 write_file 是覆盖成空内容，对 run_shell 可能执行空命令。
+        if args_error:
+            await finish({"error": args_error, "error_code": "invalid_arguments"}, "failed")
             return
 
         # 连续相同调用（同工具 + 同参数）超过阈值：不再执行，给模型一条明确的
@@ -954,15 +957,7 @@ class Agent:
         if guard is not None:
             blocked = guard.note_tool(name, args)
             if blocked:
-                fail_result = {"error": blocked, "error_code": "repeat_tool_call"}
-                await emit({"type": "tool_update", "id": tid, "name": name,
-                            "status": "failed", "result": fail_result})
-                limited = _tool_result_limited(json.dumps(fail_result, ensure_ascii=False), self.settings)
-                messages.append({"role": "tool", "tool_call_id": tid, "content": limited})
-                await self.store.add_message(
-                    session_id, "tool", limited,
-                    {"tool_call_id": tid, "name": name, "status": "failed"},
-                )
+                await finish({"error": blocked, "error_code": "repeat_tool_call"}, "failed")
                 return
 
         decision = await self._decide_tool(
@@ -976,32 +971,18 @@ class Agent:
                 result: dict = {"denied": "审批超时，已自动拒绝"}
             else:
                 result = {"denied": "用户拒绝了该操作"}
-            status = "denied"
-            await emit({"type": "tool_update", "id": tid, "name": name, "status": status, "result": result})
-        else:
-            _t0 = time.perf_counter()
-            result = await call_tool(name, args, retries=retries)
-            _m.record_tool(name, time.perf_counter() - _t0, not (result.get("error") or result.get("error_code")))
-            # 危险文件操作的备份凭证：剥离出来登记，不进工具结果
-            undoable = await self._record_checkpoint(session_id, tid, name, result.pop("_ckpt", None))
-            # 状态判定：不能用 `"error" in result`（file 名可含 error 字样），
-            # 也不能用 `denied and X or Y`（空字符串 denied 导致逻辑错乱）
-            if result.get("error") or result.get("error_code"):
-                status = "failed"
-            else:
-                status = "completed"
-            await emit({
-                "type": "tool_update", "id": tid, "name": name,
-                "status": status, "result": result, "undoable": undoable,
-            })
+            await finish(result, "denied")
+            return
 
-        text = json.dumps(result, ensure_ascii=False)
-        limited = _tool_result_limited(text, self.settings)
-        messages.append({"role": "tool", "tool_call_id": tid, "content": limited})
-        await self.store.add_message(
-            session_id, "tool", limited,
-            {"tool_call_id": tid, "name": name, "status": status},
-        )
+        _t0 = time.perf_counter()
+        result = await call_tool(name, args, retries=retries)
+        _m.record_tool(name, time.perf_counter() - _t0, not (result.get("error") or result.get("error_code")))
+        # 危险文件操作的备份凭证：剥离出来登记，不进工具结果
+        undoable = await self._record_checkpoint(session_id, tid, name, result.pop("_ckpt", None))
+        # 状态判定：不能用 `"error" in result`（file 名可含 error 字样），
+        # 也不能用 `denied and X or Y`（空字符串 denied 导致逻辑错乱）
+        status = "failed" if result.get("error") or result.get("error_code") else "completed"
+        await finish(result, status, undoable)
 
     # ---------- 会话自动命名 ----------
     async def title_for(self, message: str) -> str:
