@@ -9,6 +9,28 @@ Release mechanics are documented in [docs/VERSIONING.md](docs/VERSIONING.md).
 > Entries from 1.2.1 onward are written in English. Entries for 1.2.0 and earlier
 > are preserved verbatim in their original language as a historical record.
 
+## [1.9.13] - 2026-12-05
+
+### Added
+
+- **Per-model-call timeout**: `agent.max_llm_seconds` (default 180, 0 = off)
+  wraps each streaming round. A half-open model connection now fails with an
+  `error` event at the configured limit instead of waiting for the whole-turn
+  wall clock.
+- **Per-turn token cap**: `agent.max_turn_tokens` (default 0 = off) accumulates
+  usage across the ReAct tool loop; when reached, further tool calls stop and
+  an `error` event is emitted.
+- `TurnGuard` now carries `max_tokens`, `tokens_used`, `add_usage()`,
+  `token_exceeded()` and a body-free `snapshot()`.
+- Settings panel exposes both new limits; `AgentSettings` clamps them to
+  0–600 seconds and 0–1,000,000 tokens.
+
+### Tests
+
+- New `smoke/p45_harness_budget_test.py` covers token accumulation, caps,
+  config clamping, runtime wiring and a real 1-second streaming timeout.
+- Backend gate: 61 / 61.
+
 ## [1.9.12] - 2026-12-05
 
 ### Fixed

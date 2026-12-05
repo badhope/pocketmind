@@ -52,6 +52,8 @@ const AGENT_DEFAULTS = {
   max_tool_retries: 2,
   max_tool_chain_depth: 20,
   max_turn_seconds: 900,
+  max_llm_seconds: 180,
+  max_turn_tokens: 0,
   repeat_tool_limit: 3,
 };
 
@@ -687,6 +689,33 @@ export function SettingsPanel({
               )
             }
             hint="一次请求最多跑多久；0 = 不限制，手机端建议 900 秒。超时会自动停止并保留已有消息。"
+          />
+          <NumberField
+            id="cfg-llm-seconds"
+            label="单次模型响应上限（秒）"
+            value={form.agent?.max_llm_seconds ?? 180}
+            min={0}
+            max={600}
+            onChange={(n) =>
+              setForm((f) =>
+                f ? { ...f, agent: { ...(f.agent ?? AGENT_DEFAULTS), max_llm_seconds: n || 0 } } : f
+              )
+            }
+            hint="单次流式响应最多等多久；0 = 不限制。防止半开连接把整轮拖到墙钟上限。"
+          />
+          <NumberField
+            id="cfg-turn-tokens"
+            label="单轮 Token 上限"
+            value={form.agent?.max_turn_tokens ?? 0}
+            min={0}
+            max={1000000}
+            step={1000}
+            onChange={(n) =>
+              setForm((f) =>
+                f ? { ...f, agent: { ...(f.agent ?? AGENT_DEFAULTS), max_turn_tokens: n || 0 } } : f
+              )
+            }
+            hint="一轮对话（含多次工具循环）累计 token 超过即停止；0 = 不限制。"
           />
           <NumberField
             id="cfg-repeat-limit"

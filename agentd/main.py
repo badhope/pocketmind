@@ -33,7 +33,7 @@ from .notify import notify
 from .profile_memory import ProfileMemory
 from .skills import SkillRegistry
 
-VERSION = "1.9.12"
+VERSION = "1.9.13"
 APP_NAME = "口袋智灵"
 
 # 导出格式版本（/api/export 的 format_version 字段）。

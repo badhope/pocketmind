@@ -57,20 +57,51 @@ class TurnGuard:
     """一次用户请求内的运行时护栏。
 
     max_seconds <= 0 表示不限制墙钟（不建议，保留给测试/离线场景）。
+    max_tokens <= 0 表示不限制单轮 token。
     repeat_tool_limit <= 0 表示关闭重复检测。
     """
 
     max_seconds: float = 900
     repeat_tool_limit: int = 3
+    max_tokens: int = 0
     started_at: float = field(default_factory=time.monotonic)
     last_fingerprint: str = ""
     repeat_count: int = 0
     tool_calls: int = 0
+    tokens_used: int = 0
 
     def timed_out(self, now: float | None = None) -> bool:
         if self.max_seconds <= 0:
             return False
         return (now if now is not None else time.monotonic()) - self.started_at >= self.max_seconds
+
+    def add_usage(self, usage: dict | None) -> None:
+        """累计一次 LLM 调用的 token 用量（端点不回报时按 0 处理）。"""
+        if not usage:
+            return
+        total = usage.get("total_tokens")
+        if total is None:
+            total = int(usage.get("prompt_tokens", 0) or 0) + int(
+                usage.get("completion_tokens", 0) or 0
+            )
+        try:
+            self.tokens_used += max(0, int(total or 0))
+        except (TypeError, ValueError):
+            pass
+
+    def token_exceeded(self) -> bool:
+        if self.max_tokens <= 0:
+            return False
+        return self.tokens_used >= self.max_tokens
+
+    def snapshot(self) -> dict:
+        """给错误消息/日志用的当前护栏状态，不包含任何消息正文。"""
+        return {
+            "tool_calls": self.tool_calls,
+            "tokens_used": self.tokens_used,
+            "max_tokens": self.max_tokens,
+            "max_seconds": self.max_seconds,
+        }
 
     def note_tool(self, name: str, args: dict) -> str | None:
         """登记一次工具调用；返回非空字符串表示应阻止本次执行。

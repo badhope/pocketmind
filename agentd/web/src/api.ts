@@ -115,6 +115,8 @@ export interface AppSettings {
     max_tool_retries: number;
     max_tool_chain_depth: number;
     max_turn_seconds?: number;
+    max_llm_seconds?: number;
+    max_turn_tokens?: number;
     repeat_tool_limit?: number;
   };
   // 上下文预算与压缩

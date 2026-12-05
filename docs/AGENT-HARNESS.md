@@ -2,7 +2,7 @@
 
 > 这份文档回答一个问题：PocketMind 的 Agent 除了「会聊天、会调工具」之外，
 > 运行时该有的基础件是否齐全。对应代码在 `agentd/agent.py`、`agentd/harness.py`
-> 与 `agentd/tools/`，回归套件是 `smoke/p40_harness_test.py`。
+> 与 `agentd/tools/`，回归套件是 `smoke/p40_harness_test.py` 与 `smoke/p45_harness_budget_test.py`。
 
 ## 1. 基线矩阵（26 项）
 
@@ -18,6 +18,8 @@
 | 审批等待超时 | 已有 | `approval.py`、`main.py:_approval_timeout` | 默认 120 秒无响应自动拒绝，宁可不做也不静默放行 |
 | ReAct / Plan / 最大链长 | 已有 | `agent.py:_loop` | Plan 不执行工具；链长可配 |
 | **单轮墙钟** | **M1.3 新增** | `harness.py:TurnGuard` | 默认 900 秒；防止后台一轮跑一小时 |
+| **单次模型响应墙钟** | **1.9.13 新增** | `agent.py:_loop` | 默认 180 秒；半开连接不再拖到整轮上限 |
+| **单轮 Token 上限** | **1.9.13 新增** | `harness.py:TurnGuard` | 默认 0（不限）；跨多轮 tool loop 累计，达到即停止后续工具 |
 | **连续重复调用保护** | **M1.3 新增** | `harness.py:TurnGuard` | 同工具同参数超过阈值即拦截，给模型可恢复错误 |
 | **非法工具参数** | **M1.3 新增** | `agent.py:_run_one_tool` | JSON 坏了直接 failed，绝不用 `{}` 执行写/危险工具 |
 | 上下文预算 / 摘要 / 裁剪 | 已有 + **硬闸** | `_load_history`、`_trim`、`harness.fit_context` | 先归档再裁剪；发送前按预算做最后硬裁剪，保持 tool 对 |
@@ -62,6 +64,19 @@
 - 不进入审批、不执行 handler
 - 错误作为 tool 消息回填，模型下一轮可以修正
 
+### 单次模型响应墙钟
+
+`agent.max_llm_seconds`（默认 180，0 = 关闭）包住单次 `_stream_round`。
+整轮墙钟解决的是「一轮跑太久」，这个闸解决的是「一次流式请求卡在半开连接」：
+没有它，模型端不结束、也不报错时，用户只能等到 900 秒整轮上限。超时后发
+`error` 事件并停止本轮，不自动重试（避免重复计费）。
+
+### 单轮 Token 上限
+
+`agent.max_turn_tokens`（默认 0 = 不限）累计本轮所有 LLM 调用的 usage；
+达到上限时停止后续工具调用并发出 `error`。它和 `context.budget_tokens`
+不同：后者限制「发给模型的上下文」，前者限制「这一轮实际花掉多少 token」。
+
 ### 上下文硬闸
 
 `fit_context(messages, budget_tokens)` 在每次发给模型前运行：
@@ -97,8 +112,7 @@ M1.2 的 Git 面板是给人用的；这一层补的是**模型自己能用**的
 
 ## 4. 已知边界
 
-- 当前只做**整轮**墙钟，不做单工具墙钟之外的 LLM 请求超时覆盖；单工具超时由
-  `Tool.timeout` 负责。
+- 当前已有**整轮墙钟 + 单次模型流式墙钟**；单工具超时仍由 `Tool.timeout` 负责。
 - 重复调用保护按「连续」判定，模型隔一次再重复不会被拦；这是为了避免误伤
   正常的轮询式读取。
 - 冲突解决仍是整文件级，三栏逐块合并未做。

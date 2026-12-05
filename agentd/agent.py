@@ -12,6 +12,7 @@ import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 
 from . import metrics as _m
 from . import permissions
@@ -345,6 +346,8 @@ class Agent:
             "max_iters": _int(agent_cfg, "max_tool_chain_depth", MAX_ITERATIONS, 1, 100),
             "retries": _int(agent_cfg, "max_tool_retries", 0, 0, 10),
             "max_turn_seconds": _int(agent_cfg, "max_turn_seconds", 900, 0, 3600),
+            "max_llm_seconds": _int(agent_cfg, "max_llm_seconds", 180, 0, 600),
+            "max_turn_tokens": _int(agent_cfg, "max_turn_tokens", 0, 0, 1_000_000),
             "repeat_tool_limit": _int(agent_cfg, "repeat_tool_limit", 3, 0, 10),
             "search_limit": _int(mem_cfg, "search_limit", 5, 1, 20),
             # budget=0 在设置面板里是「自动」：按模型窗口的 75% 计算，
@@ -655,7 +658,9 @@ class Agent:
         guard = TurnGuard(
             max_seconds=float(limits["max_turn_seconds"]),
             repeat_tool_limit=int(limits["repeat_tool_limit"]),
+            max_tokens=int(limits["max_turn_tokens"]),
         )
+        max_llm_seconds = float(limits["max_llm_seconds"])
         budget_tokens = int(limits["budget_tokens"])
         for _ in range(max_iters):
             if guard.timed_out():
@@ -674,9 +679,21 @@ class Agent:
                 return
             messages = fitted
             try:
-                content_acc, tool_calls = await self._stream_round(messages, tools, emit)
+                # 单次模型流式响应也必须有墙钟：整轮 900 秒 + 半开连接会导致
+                # 一次请求挂到手机没电，且用户看不到任何错误。
+                async with (
+                    asyncio.timeout(max_llm_seconds) if max_llm_seconds > 0 else nullcontext()
+                ):
+                    content_acc, tool_calls = await self._stream_round(messages, tools, emit)
+            except TimeoutError:
+                await emit({
+                    "type": "error",
+                    "message": f"单次模型响应超过 {max_llm_seconds:g} 秒上限，已停止本轮",
+                })
+                return
             except asyncio.CancelledError:
                 raise
+            guard.add_usage(self._last_usage)
 
             # Plan 模式：首轮输出后即停止，不执行任何工具
             if self.settings.agent_mode() == "plan":
@@ -711,6 +728,16 @@ class Agent:
                 {"tool_calls": [{"id": c["id"], "name": c["function"]["name"],
                                  "args": c["function"]["arguments"][:500]} for c in calls_list]},
             )
+
+            if guard.token_exceeded():
+                await emit({
+                    "type": "error",
+                    "message": (
+                        f"本轮累计 Token 已达到上限（{guard.tokens_used}/{guard.max_tokens}），"
+                        "已停止后续工具调用"
+                    ),
+                })
+                return
 
             for call in calls_list:
                 await self._run_one_tool(
