@@ -8,6 +8,7 @@ import com.pocket.agent.agent.SubAgentRunner
 import com.pocket.agent.data.SettingsStore
 import com.pocket.agent.data.Store
 import com.pocket.agent.llm.LlmClient
+import com.pocket.agent.tools.ToolDef
 import com.pocket.agent.tools.ToolRegistry
 import org.json.JSONArray
 import org.json.JSONObject
@@ -89,6 +90,26 @@ class HarnessTest {
         loop.chat(sessionId, "测试", sse)
         sse.close()
         return out.toString(Charsets.UTF_8.name())
+    }
+
+    @Test
+    fun `两个大工具结果累计受本轮预算约束`() {
+        // 预算 1000 token → 本轮工具结果总预算 8000 字符；单条 6000。
+        settings.save(JSONObject().put("context", JSONObject().put("budget_tokens", 1000)))
+        ToolRegistry.registerDynamic(ToolDef(
+            "big_output", "返回 9000 字符", "safe", "大输出", "test-big",
+            JSONObject().put("type", "object").put("properties", JSONObject())
+        ) { _, _ -> JSONObject().put("text", "x".repeat(9000)) })
+        try {
+            val sid = store.createSession().getString("id")
+            fake.turns.add(FakeTurn(calls = listOf(Triple("c1", "big_output", """{"n":1}"""))))
+            fake.turns.add(FakeTurn(calls = listOf(Triple("c2", "big_output", """{"n":2}"""))))
+            fake.turns.add(FakeTurn(text = "完"))
+            val sse = runChat(sid)
+            assertTrue("第二次大输出应触发累计裁剪：$sse", sse.contains("\"truncated\":true"))
+        } finally {
+            ToolRegistry.removeDynamicGroup("test-big")
+        }
     }
 
     @Test

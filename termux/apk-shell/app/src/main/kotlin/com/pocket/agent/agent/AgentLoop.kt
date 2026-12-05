@@ -3,6 +3,7 @@ package com.pocket.agent.agent
 import com.pocket.agent.data.SettingsStore
 import com.pocket.agent.data.Store
 import com.pocket.agent.llm.LlmClient
+import com.pocket.agent.llm.ReasoningContext
 import com.pocket.agent.runtime.SseWriter
 import com.pocket.agent.skills.SkillRegistry
 import com.pocket.agent.tools.DeviceEnv
@@ -174,6 +175,7 @@ class AgentLoop(
 
         val cfg = settings.llmConfig()
         val client = llmFactory(cfg)
+        val replayReasoning = ReasoningContext.shouldReplay(settings.reasoningMode(), cfg.model)
         val permissionMode = settings.permissionMode()
         // plan 模式批准重发：同会话同文本 → 本次以 act 执行
         val planApproved = pendingPlans.remove(sessionId) == message
@@ -198,8 +200,9 @@ class AgentLoop(
             when (val role = m.optString("role")) {
                 "user" -> messages.put(JSONObject().put("role", "user").put("content", m.optString("content")))
                 "assistant" -> {
+                    val meta = m.optJSONObject("meta")
                     val a = JSONObject().put("role", "assistant").put("content", m.optString("content"))
-                    val tcs = m.optJSONObject("meta")?.optJSONArray("tool_calls")
+                    val tcs = meta?.optJSONArray("tool_calls")
                     if (tcs != null && tcs.length() > 0) {
                         // 存储格式 {id,name,args} → OpenAI wire 格式
                         val wire = JSONArray()
@@ -215,6 +218,11 @@ class AgentLoop(
                             )
                         }
                         a.put("tool_calls", wire)
+                    }
+                    // 历史里的 thinking 只在厂商协议需要时回传；UI 恢复走同一份 meta。
+                    val priorReasoning = meta?.optString("reasoning") ?: ""
+                    if (replayReasoning && priorReasoning.isNotBlank()) {
+                        a.put("reasoning_content", priorReasoning)
                     }
                     messages.put(a)
                 }
@@ -233,6 +241,7 @@ class AgentLoop(
         trimToBudget(messages)
 
         val tools = if (permissionMode == "chat") null else ToolRegistry.schemaJson(allowedTools)
+        val toolBudget = ToolOutputBudget.fromBudgetTokens(settings.contextCfg().budgetTokens)
         val agentCfg = settings.agentCfg()
         val guard = TurnGuard(agentCfg.maxTurnSeconds, agentCfg.repeatToolLimit)
         var depth = 0
@@ -248,6 +257,7 @@ class AgentLoop(
                 depth += 1
                 val acc = LlmClient.ToolCallAccumulator()
                 val textBuf = StringBuilder()
+                val reasoningBuf = StringBuilder()
                 var usage: LlmClient.Usage? = null
                 val calls = client.streamChat(messages, tools, callbacks = object : LlmClient.StreamCallbacks {
                     override fun onText(delta: String) {
@@ -256,6 +266,7 @@ class AgentLoop(
                     }
 
                     override fun onReasoning(delta: String) {
+                        reasoningBuf.append(delta)
                         sse.send(JSONObject().put("type", "thinking").put("text", delta).toString())
                     }
 
@@ -278,6 +289,7 @@ class AgentLoop(
                 }
 
                 val assistantMeta = JSONObject()
+                if (reasoningBuf.isNotEmpty()) assistantMeta.put("reasoning", reasoningBuf.toString())
                 if (usage != null) {
                     assistantMeta.put("usage", usage!!.json())
                     totalPrompt += usage!!.promptTokens
@@ -328,14 +340,20 @@ class AgentLoop(
                             .put("function", JSONObject().put("name", name).put("arguments", args))
                     )
                 }
-                messages.put(JSONObject().put("role", "assistant")
-                    .put("content", textBuf.toString()).put("tool_calls", wireForContext))
+                val contextAssistant = JSONObject().put("role", "assistant")
+                    .put("content", textBuf.toString()).put("tool_calls", wireForContext)
+                // DeepSeek V4 的工具续轮要求同轮 reasoning_content 立即回传，
+                // 只写历史不够：下一次模型请求就在本次循环里发生。
+                if (replayReasoning && reasoningBuf.isNotEmpty()) {
+                    contextAssistant.put("reasoning_content", reasoningBuf.toString())
+                }
+                messages.put(contextAssistant)
 
                 val env = DeviceEnv(appContext(), store, sessionId)
                 for ((tid, name, argsStr) in calls) {
                     if (run.cancelled) break
                     runOneTool(sessionId, run, env, sse, messages, tid, name, argsStr,
-                        permissionMode, guard, headless, allowedTools)
+                        permissionMode, guard, headless, allowedTools, toolBudget)
                 }
             }
             if (depth >= agentCfg.maxToolChainDepth) {
@@ -365,6 +383,7 @@ class AgentLoop(
         guard: TurnGuard,
         headless: Boolean = false,
         allowedTools: Set<String>? = null,
+        toolBudget: ToolOutputBudget,
     ) {
         val parsed = runCatching { JSONObject(argsStr.ifBlank { "{}" }) }
         val args = parsed.getOrDefault(JSONObject())
@@ -461,38 +480,35 @@ class AgentLoop(
         val update = JSONObject().put("type", "tool_update").put("id", tid).put("name", name)
             .put("status", status).put("result", result)
         if (undoable) update.put("undoable", true)
-        sse.send(update.toString())
         // 落库存全文（用户回看时不该丢内容），但送进上下文必须裁剪：
-        // 一条 run_shell 的 30KB 输出 ≈ 7500 token，且之后每轮都会重发。
+        // 单条受 limit 约束，本轮累计受 toolBudget 约束；两次大输出不能叠加挤爆窗口。
         val fullText = result.toString()
-        val contextText = limitToolResult(fullText)
-        messages.put(JSONObject().put("role", "tool").put("tool_call_id", tid).put("content", contextText))
+        val clipped = toolBudget.clip(fullText, toolResultLimit())
+        if (clipped.truncated) {
+            update.put("truncated", true).put("output_chars", clipped.originalChars)
+        }
+        sse.send(update.toString())
+        messages.put(JSONObject().put("role", "tool").put("tool_call_id", tid).put("content", clipped.text))
         store.addMessage(sessionId, "tool", fullText,
             JSONObject().put("tool_call_id", tid).put("name", name).put("status", status))
     }
 
     /**
-     * 工具结果入上下文的截断（对齐 Python `_tool_result_limited`）。
+     * 单条工具结果入上下文的字符上限（对齐 Python `_tool_result_limited`）。
      *
      * - 配了 `context.budget_tokens`：单条上限 = 预算 15%（×4 字符/token），
      *   下限 400、硬顶 60000 字符（≈1.5 万 token）。硬顶不能省——budget=200000
      *   按比例会给出 12 万字符，一条 cat 大文件就足以挤爆整个上下文。
      * - 未配置：固定 6000 字符（与 Python MAX_TOOL_TEXT 同值）。
-     * 超限保留首尾、中间标注省略，避免丢掉开头的结构字段与结尾的统计/结论。
+     * 实际截断由 ToolOutputBudget 统一保留首尾。
      */
-    private fun limitToolResult(text: String): String {
+    private fun toolResultLimit(): Int {
         val ctx = settings.contextCfg()
-        val limit = if (ctx.budgetTokens > 0) {
+        return if (ctx.budgetTokens > 0) {
             maxOf(400, minOf((ctx.budgetTokens * 0.15 * 4).toInt(), MAX_TOOL_TEXT_HARD_CAP))
         } else {
             MAX_TOOL_TEXT
         }
-        if (text.length <= limit) return text
-        val head = limit * 2 / 3
-        val tail = limit - head - 60
-        return text.take(head) +
-            "\n…（工具输出已截断，原文 ${text.length} 字符，仅保留首尾）…\n" +
-            text.takeLast(maxOf(0, tail))
     }
 
     /**
@@ -509,7 +525,10 @@ class AgentLoop(
         val cfg = settings.contextCfg()
         val budget = cfg.budgetTokens
         if (budget <= 0) return
-        fun est(msg: JSONObject): Int = msg.optString("content").length / CHARS_PER_TOKEN + 8
+        fun est(msg: JSONObject): Int {
+            val reasoning = msg.optString("reasoning_content", "").length
+            return (msg.optString("content").length + reasoning) / CHARS_PER_TOKEN + 8
+        }
         var total = 0
         for (i in 0 until messages.length()) total += est(messages.optJSONObject(i) ?: JSONObject())
         if (total <= budget) return

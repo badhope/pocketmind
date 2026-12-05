@@ -9,6 +9,34 @@ Release mechanics are documented in [docs/VERSIONING.md](docs/VERSIONING.md).
 > Entries from 1.2.1 onward are written in English. Entries for 1.2.0 and earlier
 > are preserved verbatim in their original language as a historical record.
 
+## [1.9.19] - 2026-12-05
+
+### Added
+
+- **Native tool output budget**: Android `ToolOutputBudget` now mirrors Python's
+  per-turn cumulative limit (45% of `context.budget_tokens`, 8K–240K chars)
+  on top of the existing per-result cap (15%, 400–60K). `tool_update` carries
+  `truncated` and `output_chars`; persisted tool messages still keep the full
+  text.
+- **Native reasoning context**: `reasoning_content` is captured into
+  `meta.reasoning`, replayed in the same tool round and restored from history.
+  `llm.reasoning_context` (`auto/on/off`) is honored; auto only targets DeepSeek
+  V4/V3.2. Token trimming now counts reasoning characters.
+
+### Changed
+
+- Android's `AgentLoop` keeps a per-turn output budget; after it is exhausted a
+  tool still gets a 400-char minimum window so errors are not completely hidden.
+- Android history replay attaches `reasoning_content` only when the configured
+  policy requires it; OpenAI-compatible endpoints and other models stay clean.
+
+### Tests
+
+- Kotlin: `ToolOutputBudgetTest` (4), `ReasoningContextTest` (2),
+  `ReasoningContractTest` (2), plus an AgentLoop cumulative-budget integration
+  case. Debug/release suite: 232 tests / 2 skip / 0 failures.
+- Backend 68/68; frontend 88 tests.
+
 ## [1.9.18] - 2026-12-05
 
 ### Added

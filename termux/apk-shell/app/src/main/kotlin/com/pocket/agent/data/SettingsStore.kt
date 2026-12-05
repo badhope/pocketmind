@@ -75,6 +75,12 @@ class SettingsStore(context: Context) {
         return if (m in setOf("auto", "approve", "chat")) m else "approve"
     }
 
+    /** thinking 回传策略；与 Python `llm.reasoning_context` 同名同值。 */
+    @Synchronized fun reasoningMode(): String {
+        val m = data.optJSONObject("llm")?.optString("reasoning_context", "auto") ?: "auto"
+        return if (m in setOf("auto", "on", "off")) m else "auto"
+    }
+
     @Synchronized fun agentMode(): String {
         val m = data.optString("agent_mode", "act")
         return if (m in setOf("plan", "act")) m else "act"
