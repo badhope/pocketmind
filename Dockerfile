@@ -9,7 +9,7 @@ COPY agentd/web/ ./agentd/web/
 RUN cd agentd/web && npm run build
 
 # ---- 阶段 2：Python 运行时 ----
-FROM python:3.12-slim
+FROM python:3.15-slim
 ENV PYTHONUNBUFFERED=1 \
     AGENT_HOME=/data
 WORKDIR /app
