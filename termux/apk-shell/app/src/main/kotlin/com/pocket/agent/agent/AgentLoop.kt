@@ -3,8 +3,11 @@ package com.pocket.agent.agent
 import com.pocket.agent.data.SettingsStore
 import com.pocket.agent.data.Store
 import com.pocket.agent.llm.LlmClient
-import com.pocket.agent.runtime.SseWriter
+import com.pocket.agent.llm.ReasoningContext
+import com.pocket.agent.runtime.EventSink
+import com.pocket.agent.skills.SkillRegistry
 import com.pocket.agent.tools.DeviceEnv
+import com.pocket.agent.tools.ToolDef
 import com.pocket.agent.tools.ToolRegistry
 import org.json.JSONArray
 import org.json.JSONObject
@@ -24,11 +27,17 @@ class AgentLoop(
     private val store: Store,
     private val settings: SettingsStore,
     private val approval: ApprovalCenter,
+    /** 原生技能目录；null 时不注入技能、不注册 read_skill。 */
+    val skills: SkillRegistry? = null,
     /** LLM 客户端工厂：生产环境走真端点；测试注入脚本化假客户端（不碰网络）。 */
     val llmFactory: (SettingsStore.LlmConfig) -> LlmClient = { LlmClient(it) },
 ) {
     /** 每会话进行中的循环：用于排队与 /api/stop。 */
-    class Run(val pending: ArrayDeque<String> = ArrayDeque()) {
+    class Run(
+        /** 本 run 的稳定标识；事件层用它对 SSE 断线后的重放定位。 */
+        val runId: String = Store.newId(),
+        val pending: ArrayDeque<String> = ArrayDeque(),
+    ) {
         @Volatile var cancelled = false
         @Volatile var awaitingApproval: PendingApproval? = null
     }
@@ -49,12 +58,46 @@ class AgentLoop(
     private var totalCompletion = 0
     private var llmCalls = 0
 
+    init {
+        // 1.9 内置 Agent 工具依赖运行期的 settings / store / 本循环，无法放进
+        // ToolRegistry 的静态 init。这里统一安装，测试与生产走同一条装配路径。
+        com.pocket.agent.tools.ToolRegistry.registerDynamic(QwenCodeRunner.toolDef(settings))
+        com.pocket.agent.tools.ToolRegistry.registerDynamic(SubAgentRunner.toolDef(this, store))
+        if (skills != null) {
+            ToolRegistry.registerDynamic(ToolDef(
+                "read_skill", "读取一个技能的完整步骤。先看 system 里的技能索引，匹配时才调用。",
+                "safe", "读取技能正文", "skills",
+                JSONObject().put("type", "object")
+                    .put("properties", JSONObject().put("name",
+                        JSONObject().put("type", "string").put("description", "技能名，必须来自技能索引")))
+                    .put("required", JSONArray().put("name")),
+            ) { args, _ ->
+                val name = args.optString("name").trim()
+                val body = skills.read(name)
+                if (body == null) {
+                    JSONObject().put("error", "没有名为 $name 的技能")
+                        .put("error_code", "skill_not_found")
+                        .put("available", JSONArray(skills.list().map { it.name }))
+                } else {
+                    JSONObject().put("skill", name).put("content", body).put("chars", body.length)
+                }
+            })
+        }
+    }
+
     fun isRunning(sessionId: String): Boolean = runs.containsKey(sessionId)
+
+    /** 当前会话的活动 run；没有则 null。事件层据此决定 active 端点返回谁。 */
+    fun activeRun(sessionId: String): Run? = runs[sessionId]
 
     fun cancelRun(sessionId: String): Boolean {
         val r = runs[sessionId] ?: return false
         r.cancelled = true
         return true
+    }
+
+    fun cancelAll() {
+        runs.values.forEach { it.cancelled = true }
     }
 
     fun pendingFor(sessionId: String): List<PendingApproval> =
@@ -69,16 +112,26 @@ class AgentLoop(
                 .put("total_tokens", totalPrompt + totalCompletion))
 
     /**
-     * 处理一条用户消息（阻塞，占用连接线程直到 done/error）。
-     * emit 直接写 SSE；审批等待期间流保持打开（帧不发，连接不断）。
+     * 处理一条用户消息（阻塞）。
+     *
+     * 事件出口是 [EventSink] 而不是 HTTP 连接：生产环境接 `RunEventSink`，
+     * 由 run 事件层负责 run_id/seq、落库与广播；测试可直接接 `SseWriter`。
+     * 审批等待期间不产生帧，但 run 本身不受连接存活影响。
      *
      * [headless]：无人在看界面（定时任务触发）。此时需要审批的工具**直接拒绝**，
      * 不再等 120 秒——后台没有任何人能点批准，等满只会让任务白转两分钟，
      * 用户还以为任务卡住了。拒绝理由写清楚，任务结果里能看到。
      */
-    fun chat(sessionId: String, message: String, sse: SseWriter, headless: Boolean = false) {
+    fun chat(
+        sessionId: String,
+        message: String,
+        sse: EventSink,
+        headless: Boolean = false,
+        allowedTools: Set<String>? = null,
+        runId: String? = null,
+    ) {
         sse.send(JSONObject().put("type", "session").put("session_id", sessionId).toString())
-        val run = Run()
+        val run = Run(runId ?: Store.newId())
         val existing = runs.putIfAbsent(sessionId, run)
         if (existing != null) {
             existing.pending.addLast(message)
@@ -90,7 +143,7 @@ class AgentLoop(
         try {
             var current = message
             do {
-                runOne(sessionId, current, run, sse, headless)
+                runOne(sessionId, current, run, sse, headless, allowedTools)
                 current = ""
                 synchronized(run.pending) {
                     if (run.pending.isNotEmpty()) {
@@ -105,7 +158,14 @@ class AgentLoop(
         }
     }
 
-    private fun runOne(sessionId: String, message: String, run: Run, sse: SseWriter, headless: Boolean = false) {
+    private fun runOne(
+        sessionId: String,
+        message: String,
+        run: Run,
+        sse: EventSink,
+        headless: Boolean = false,
+        allowedTools: Set<String>? = null,
+    ) {
         val llmReady = settings.llmReady()
         if (!llmReady) {
             val missing = settings.llmMissing().joinToString("、")
@@ -130,6 +190,7 @@ class AgentLoop(
 
         val cfg = settings.llmConfig()
         val client = llmFactory(cfg)
+        val replayReasoning = ReasoningContext.shouldReplay(settings.reasoningMode(), cfg.model)
         val permissionMode = settings.permissionMode()
         // plan 模式批准重发：同会话同文本 → 本次以 act 执行
         val planApproved = pendingPlans.remove(sessionId) == message
@@ -154,8 +215,9 @@ class AgentLoop(
             when (val role = m.optString("role")) {
                 "user" -> messages.put(JSONObject().put("role", "user").put("content", m.optString("content")))
                 "assistant" -> {
+                    val meta = m.optJSONObject("meta")
                     val a = JSONObject().put("role", "assistant").put("content", m.optString("content"))
-                    val tcs = m.optJSONObject("meta")?.optJSONArray("tool_calls")
+                    val tcs = meta?.optJSONArray("tool_calls")
                     if (tcs != null && tcs.length() > 0) {
                         // 存储格式 {id,name,args} → OpenAI wire 格式
                         val wire = JSONArray()
@@ -171,6 +233,11 @@ class AgentLoop(
                             )
                         }
                         a.put("tool_calls", wire)
+                    }
+                    // 历史里的 thinking 只在厂商协议需要时回传；UI 恢复走同一份 meta。
+                    val priorReasoning = meta?.optString("reasoning") ?: ""
+                    if (replayReasoning && priorReasoning.isNotBlank()) {
+                        a.put("reasoning_content", priorReasoning)
                     }
                     messages.put(a)
                 }
@@ -188,13 +255,24 @@ class AgentLoop(
         // 消息永远保留——丢到最后一问一答仍然可回答。
         trimToBudget(messages)
 
-        val tools = if (permissionMode == "chat") null else ToolRegistry.schemaJson()
+        val tools = if (permissionMode == "chat") null else ToolRegistry.schemaJson(allowedTools)
+        val toolBudget = ToolOutputBudget.fromBudgetTokens(settings.contextCfg().budgetTokens)
+        val agentCfg = settings.agentCfg()
+        val guard = TurnGuard(agentCfg.maxTurnSeconds, agentCfg.repeatToolLimit)
         var depth = 0
         try {
-            while (depth < MAX_DEPTH && !run.cancelled) {
+            while (depth < agentCfg.maxToolChainDepth && !run.cancelled) {
+                if (guard.timedOut()) {
+                    sse.send(JSONObject().put("type", "error")
+                        .put("code", "turn_timeout")
+                        .put("message", "turn_timeout：本轮已超过 ${agentCfg.maxTurnSeconds} 秒，已自动停止").toString())
+                    sse.send(JSONObject().put("type", "done").put("stop_reason", "turn_timeout").toString())
+                    return
+                }
                 depth += 1
                 val acc = LlmClient.ToolCallAccumulator()
                 val textBuf = StringBuilder()
+                val reasoningBuf = StringBuilder()
                 var usage: LlmClient.Usage? = null
                 val calls = client.streamChat(messages, tools, callbacks = object : LlmClient.StreamCallbacks {
                     override fun onText(delta: String) {
@@ -203,6 +281,7 @@ class AgentLoop(
                     }
 
                     override fun onReasoning(delta: String) {
+                        reasoningBuf.append(delta)
                         sse.send(JSONObject().put("type", "thinking").put("text", delta).toString())
                     }
 
@@ -216,8 +295,16 @@ class AgentLoop(
                     sse.send(JSONObject().put("type", "done").put("stop_reason", "cancelled").toString())
                     return
                 }
+                if (guard.timedOut()) {
+                    sse.send(JSONObject().put("type", "error")
+                        .put("code", "turn_timeout")
+                        .put("message", "turn_timeout：本轮已超过 ${agentCfg.maxTurnSeconds} 秒，已自动停止").toString())
+                    sse.send(JSONObject().put("type", "done").put("stop_reason", "turn_timeout").toString())
+                    return
+                }
 
                 val assistantMeta = JSONObject()
+                if (reasoningBuf.isNotEmpty()) assistantMeta.put("reasoning", reasoningBuf.toString())
                 if (usage != null) {
                     assistantMeta.put("usage", usage!!.json())
                     totalPrompt += usage!!.promptTokens
@@ -268,16 +355,23 @@ class AgentLoop(
                             .put("function", JSONObject().put("name", name).put("arguments", args))
                     )
                 }
-                messages.put(JSONObject().put("role", "assistant")
-                    .put("content", textBuf.toString()).put("tool_calls", wireForContext))
+                val contextAssistant = JSONObject().put("role", "assistant")
+                    .put("content", textBuf.toString()).put("tool_calls", wireForContext)
+                // DeepSeek V4 的工具续轮要求同轮 reasoning_content 立即回传，
+                // 只写历史不够：下一次模型请求就在本次循环里发生。
+                if (replayReasoning && reasoningBuf.isNotEmpty()) {
+                    contextAssistant.put("reasoning_content", reasoningBuf.toString())
+                }
+                messages.put(contextAssistant)
 
                 val env = DeviceEnv(appContext(), store, sessionId)
                 for ((tid, name, argsStr) in calls) {
                     if (run.cancelled) break
-                    runOneTool(sessionId, run, env, sse, messages, tid, name, argsStr, permissionMode, headless)
+                    runOneTool(sessionId, run, env, sse, messages, tid, name, argsStr,
+                        permissionMode, guard, headless, allowedTools, toolBudget)
                 }
             }
-            if (depth >= MAX_DEPTH) {
+            if (depth >= agentCfg.maxToolChainDepth) {
                 sse.send(JSONObject().put("type", "error").put("message", "工具调用次数过多，已自动停止").toString())
                 sse.send(JSONObject().put("type", "done").put("stop_reason", "max_depth").toString())
             }
@@ -295,23 +389,54 @@ class AgentLoop(
         sessionId: String,
         run: Run,
         env: DeviceEnv,
-        sse: SseWriter,
+        sse: EventSink,
         messages: JSONArray,
         tid: String,
         name: String,
         argsStr: String,
         mode: String,
+        guard: TurnGuard,
         headless: Boolean = false,
+        allowedTools: Set<String>? = null,
+        toolBudget: ToolOutputBudget,
     ) {
-        val args = runCatching { JSONObject(argsStr.ifEmpty { "{}" }) }.getOrDefault(JSONObject())
+        val parsed = runCatching { JSONObject(argsStr.ifBlank { "{}" }) }
+        val args = parsed.getOrDefault(JSONObject())
         val tool = ToolRegistry.byName(name)
         sse.send(JSONObject().put("type", "tool_start").put("id", tid).put("name", name).put("input", args).toString())
+
+        // 参数坏了绝不能回退成 {} 继续执行：对 write_file 是覆盖空内容，
+        // 对 run_shell 可能执行一条空命令。直接回一条可恢复错误给模型。
+        if (parsed.isFailure) {
+            val fail = JSONObject().put("error", "工具参数不是合法 JSON：${parsed.exceptionOrNull()?.message ?: ""}")
+                .put("error_code", "invalid_arguments")
+            sse.send(JSONObject().put("type", "tool_update").put("id", tid).put("name", name)
+                .put("status", "failed").put("result", fail).toString())
+            val text = fail.toString()
+            messages.put(JSONObject().put("role", "tool").put("tool_call_id", tid).put("content", text))
+            store.addMessage(sessionId, "tool", text,
+                JSONObject().put("tool_call_id", tid).put("name", name).put("status", "failed"))
+            return
+        }
+
+        // 连续相同调用（同工具 + 同参数）超过阈值：不执行，给模型可恢复错误。
+        guard.noteTool(name, args)?.let { blocked ->
+            val fail = JSONObject().put("error", blocked).put("error_code", TurnGuard.ERROR_CODE)
+            sse.send(JSONObject().put("type", "tool_update").put("id", tid).put("name", name)
+                .put("status", "failed").put("result", fail).toString())
+            val text = fail.toString()
+            messages.put(JSONObject().put("role", "tool").put("tool_call_id", tid).put("content", text))
+            store.addMessage(sessionId, "tool", text,
+                JSONObject().put("tool_call_id", tid).put("name", name).put("status", "failed"))
+            return
+        }
 
         // ---- 决策（与 _decide_tool 逐条对齐）----
         // headless（定时任务）分支必须排在审批之前：后台没人能点批准，
         // 走到 awaitDecision 就是白等 120 秒再被超时拒绝。
         val decision: String = when {
             mode == "chat" -> "deny"
+            allowedTools != null && name !in allowedTools -> "deny"
             approval.isAutoDenied(name) -> "deny"
             approval.isAutoAllowed(name, sessionId) -> "allow"
             headless && (tool == null || needsAsk(tool.risk, mode)) -> "headless_denied"
@@ -370,38 +495,35 @@ class AgentLoop(
         val update = JSONObject().put("type", "tool_update").put("id", tid).put("name", name)
             .put("status", status).put("result", result)
         if (undoable) update.put("undoable", true)
-        sse.send(update.toString())
         // 落库存全文（用户回看时不该丢内容），但送进上下文必须裁剪：
-        // 一条 run_shell 的 30KB 输出 ≈ 7500 token，且之后每轮都会重发。
+        // 单条受 limit 约束，本轮累计受 toolBudget 约束；两次大输出不能叠加挤爆窗口。
         val fullText = result.toString()
-        val contextText = limitToolResult(fullText)
-        messages.put(JSONObject().put("role", "tool").put("tool_call_id", tid).put("content", contextText))
+        val clipped = toolBudget.clip(fullText, toolResultLimit())
+        if (clipped.truncated) {
+            update.put("truncated", true).put("output_chars", clipped.originalChars)
+        }
+        sse.send(update.toString())
+        messages.put(JSONObject().put("role", "tool").put("tool_call_id", tid).put("content", clipped.text))
         store.addMessage(sessionId, "tool", fullText,
             JSONObject().put("tool_call_id", tid).put("name", name).put("status", status))
     }
 
     /**
-     * 工具结果入上下文的截断（对齐 Python `_tool_result_limited`）。
+     * 单条工具结果入上下文的字符上限（对齐 Python `_tool_result_limited`）。
      *
      * - 配了 `context.budget_tokens`：单条上限 = 预算 15%（×4 字符/token），
      *   下限 400、硬顶 60000 字符（≈1.5 万 token）。硬顶不能省——budget=200000
      *   按比例会给出 12 万字符，一条 cat 大文件就足以挤爆整个上下文。
      * - 未配置：固定 6000 字符（与 Python MAX_TOOL_TEXT 同值）。
-     * 超限保留首尾、中间标注省略，避免丢掉开头的结构字段与结尾的统计/结论。
+     * 实际截断由 ToolOutputBudget 统一保留首尾。
      */
-    private fun limitToolResult(text: String): String {
+    private fun toolResultLimit(): Int {
         val ctx = settings.contextCfg()
-        val limit = if (ctx.budgetTokens > 0) {
+        return if (ctx.budgetTokens > 0) {
             maxOf(400, minOf((ctx.budgetTokens * 0.15 * 4).toInt(), MAX_TOOL_TEXT_HARD_CAP))
         } else {
             MAX_TOOL_TEXT
         }
-        if (text.length <= limit) return text
-        val head = limit * 2 / 3
-        val tail = limit - head - 60
-        return text.take(head) +
-            "\n…（工具输出已截断，原文 ${text.length} 字符，仅保留首尾）…\n" +
-            text.takeLast(maxOf(0, tail))
     }
 
     /**
@@ -418,7 +540,10 @@ class AgentLoop(
         val cfg = settings.contextCfg()
         val budget = cfg.budgetTokens
         if (budget <= 0) return
-        fun est(msg: JSONObject): Int = msg.optString("content").length / CHARS_PER_TOKEN + 8
+        fun est(msg: JSONObject): Int {
+            val reasoning = msg.optString("reasoning_content", "").length
+            return (msg.optString("content").length + reasoning) / CHARS_PER_TOKEN + 8
+        }
         var total = 0
         for (i in 0 until messages.length()) total += est(messages.optJSONObject(i) ?: JSONObject())
         if (total <= budget) return
@@ -589,10 +714,11 @@ class AgentLoop(
         if (mode == "approve") {
             append("当前是逐次审批模式：write/danger 工具需要用户确认，请勿尝试绕过。")
         }
+        val block = skills?.systemBlock().orEmpty()
+        if (block.isNotEmpty()) append("\n\n").append(block)
     }
 
     companion object {
-        private const val MAX_DEPTH = 8
         /** 单条工具结果入上下文的固定上限（未配置预算时），与 Python MAX_TOOL_TEXT 同值。 */
         private const val MAX_TOOL_TEXT = 6000
         /** 按预算放大时的硬顶：约 1.5 万 token，再大就不是"上下文"而是"文件传输"了。 */

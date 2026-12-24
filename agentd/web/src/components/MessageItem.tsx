@@ -3,6 +3,7 @@ import { marked } from "marked";
 import DOMPurify from "dompurify";
 import type { Msg, Part, ToolPart } from "../types";
 import type { ApprovalDecision } from "../api";
+import { api } from "../api";
 import { IconChevron } from "./icons";
 import { formatToolResult } from "../lib/format";
 import { structuredResult } from "../lib/structuredResult";
@@ -78,18 +79,29 @@ function formatTime(ts?: number): string {
 }
 
 // 少数工具的内部名对用户毫无意义，给中文标签；其余保持原名（技术用户认这个）
-// 工具内部名 → 中文标签。覆盖全部 39 个工具：审批卡与工具卡都会显示它，
+// 工具内部名 → 中文标签。覆盖全部内置工具：审批卡与工具卡都会显示它，
 // 留英文名会让非技术用户看不懂自己正在批准什么（截图巡检发现 run_shell 裸露）。
 const TOOL_LABEL: Record<string, string> = {
   // agent / 编排
+  qwen_code: "运行 Qwen Code",
   subagent: "子代理",
   todo_write: "任务清单",
+  todo_read: "读取任务清单",
   todo_clear: "清空任务清单",
   // 文件
   list_dir: "列出目录",
   read_file: "读取文件",
   write_file: "写入文件",
+  edit_file: "编辑文件",
   delete_file: "删除文件",
+  grep: "全文搜索",
+  glob: "查找文件",
+  git_diff: "查看 Git 差异",
+  git_status: "Git 状态",
+  git_log: "Git 历史",
+  git_commit: "提交 Git",
+  apply_patch: "应用补丁",
+  run_tests: "运行测试",
   // 知识库 / 记忆
   kb_add: "存入知识库",
   kb_search: "检索知识库",
@@ -143,6 +155,17 @@ const STATUS_LABEL: Record<ToolPart["status"], string> = {
   denied: "已拒绝",
 };
 
+/** Android 运行时权限 → 用户能看懂的中文名；未知权限保持原样。 */
+const PERMISSION_LABEL: Record<string, string> = {
+  "android.permission.POST_NOTIFICATIONS": "通知",
+  "android.permission.ACCESS_FINE_LOCATION": "精确位置",
+  "android.permission.ACCESS_COARSE_LOCATION": "大致位置",
+  "android.permission.CAMERA": "相机",
+  "android.permission.SEND_SMS": "发送短信",
+  "android.permission.READ_SMS": "读取短信",
+  "android.permission.CALL_PHONE": "拨打电话",
+};
+
 function ToolCard({
   tool,
   onApproval,
@@ -158,6 +181,32 @@ function ToolCard({
 }) {
   const [open, setOpen] = useState(tool.status === "waiting");
   const [copied, setCopied] = useState(false);
+  const [permBusy, setPermBusy] = useState(false);
+  const [permMsg, setPermMsg] = useState("");
+  const permNames = useMemo(() => {
+    const r = tool.result;
+    if (!r || r.error_code !== "permission_required") return [];
+    return Array.isArray(r.permissions) ? r.permissions.map(String) : [];
+  }, [tool.result]);
+  const grantPermissions = async () => {
+    if (permBusy || permNames.length === 0) return;
+    setPermBusy(true);
+    setPermMsg("");
+    try {
+      const res = await api.post<{ ok?: boolean; results?: Record<string, boolean> }>(
+        "/api/permissions/request",
+        { permissions: permNames }
+      );
+      const denied = Object.entries(res.results ?? {}).filter(([, granted]) => !granted).map(([name]) => name);
+      setPermMsg(res.ok
+        ? "已授予，请重新发送刚才的操作"
+        : `未全部授予${denied.length ? `（${denied.map((n) => PERMISSION_LABEL[n] ?? n).join("、")}）` : ""}`);
+    } catch (e) {
+      setPermMsg((e as Error).message || "授权请求失败");
+    } finally {
+      setPermBusy(false);
+    }
+  };
   const bodyId = useMemo(() => `tool-${tool.id}-${Math.random().toString(36).slice(2, 6)}`, [tool.id]);
   const inputText =
     typeof tool.input === "string"
@@ -220,7 +269,11 @@ function ToolCard({
       </button>
       {open && (
         <div className="tool-body" id={bodyId}>
-          <pre className="tool-input">$ {inputText}</pre>
+          {waiting && tool.preview ? (
+            <pre className="approval-diff" aria-label="改动预览">{tool.preview}</pre>
+          ) : (
+            <pre className="tool-input">$ {inputText}</pre>
+          )}
           {waiting && (
             <div className="approval">
               <p className="approval-summary">
@@ -268,6 +321,18 @@ function ToolCard({
               )}
               <button className="tool-copy" onClick={() => void copyResult()} title="复制结果">
                 {copied ? "已复制" : "复制"}
+              </button>
+            </div>
+          )}
+          {!waiting && permNames.length > 0 && (
+            <div className="permission-bar">
+              <div className="permission-text">
+                <strong>缺少系统权限</strong>
+                <span>{permNames.map((n) => PERMISSION_LABEL[n] ?? n).join("、")}</span>
+                {permMsg && <span className="permission-msg">{permMsg}</span>}
+              </div>
+              <button className="btn sm primary" disabled={permBusy} onClick={() => void grantPermissions()}>
+                {permBusy ? "等待系统弹窗…" : "授予权限"}
               </button>
             </div>
           )}
