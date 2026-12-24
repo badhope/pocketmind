@@ -95,6 +95,26 @@ describe("safeJson：宽松解析", () => {
 });
 
 describe("restore：历史消息重建", () => {
+  it("工具卡优先用 args_preview，兼容旧会话的截断 args", () => {
+    const out = restore([
+      {
+        id: 1,
+        role: "assistant",
+        content: "",
+        meta: {
+          tool_calls: [{
+            id: "t1", name: "write_file",
+            args: '{"content":"截断',
+            args_preview: '{"path":"a.txt"}',
+          }],
+        },
+      },
+    ]);
+    const toolPart = out[0].parts.find((p) => p.type === "tool");
+    expect(toolPart?.type).toBe("tool");
+    if (toolPart?.type === "tool") expect(toolPart.tool.input).toEqual({ path: "a.txt" });
+  });
+
   it("user/assistant 交替重建为 Msg[]", () => {
     const stored: StoredMessage[] = [
       { id: 1, role: "user", content: "列出文件", meta: {} },

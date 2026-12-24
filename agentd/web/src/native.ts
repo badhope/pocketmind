@@ -16,21 +16,17 @@ interface PocketNativeBridge {
   notify?: (title: string, body: string) => void;
   /** 从 Termux 读取 agentd 访问令牌；读不到返回空串 */
   readToken?: () => string;
-  /** 默认部署仓库地址（由原生 resValue 注入，与 Java 同源） */
-  getRepoUrl?: () => string;
-  /** 一键部署：在 Termux 中装依赖、克隆仓库、安装并启动 agentd */
+  /** 一键部署 agentd（仅壳内） */
   deployAgent?: (repoUrl: string) => void;
-  /** 仅启动已部署的 agentd */
+  /** 启动已部署的 agentd（仅壳内） */
   startAgent?: () => void;
-  /** 重新执行健康检查 */
+  /** 重新执行健康检查（仅壳内） */
   checkAgain?: () => void;
-  /** 打开 Termux 的 F-Droid 下载页 */
-  openFdroid?: () => void;
-  /** 把文本保存为文件（WebView 里 <a download> 不生效，走原生保存）；返回保存路径 */
-  saveTextFile?: (fileName: string, content: string) => string;
-  /** 系统是否已豁免本应用的电池优化 */
+  /** 用系统保存对话框导出文本文件；返回保存路径或 null */
+  saveTextFile?: (fileName: string, content: string) => string | null;
+  /** 是否已忽略电池优化 */
   isBatteryOptimizationIgnored?: () => boolean;
-  /** 打开系统的「忽略电池优化」申请页 */
+  /** 请求忽略电池优化 */
   requestIgnoreBatteryOptimization?: () => void;
 }
 
@@ -123,15 +119,6 @@ export function notify(title: string, body: string): void {
 export function readNativeToken(): string {
   try {
     return getBridge()?.readToken?.() ?? "";
-  } catch {
-    return "";
-  }
-}
-
-/** 默认部署仓库地址（壳内可用；浏览器返回 ""）。 */
-export function getNativeRepoUrl(): string {
-  try {
-    return getBridge()?.getRepoUrl?.() ?? "";
   } catch {
     return "";
   }
