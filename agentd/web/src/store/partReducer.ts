@@ -24,6 +24,7 @@ export function applyEvent(msg: Msg, ev: ChatEvent): Msg {
         id: ev.id,
         name: ev.name,
         input: ev.input,
+        preview: ev.preview,
         status: "running",
         // 记下本地开始时刻：后端不发耗时字段，前端自算即可（同机、精度足够）
         startedAt: Date.now(),
@@ -39,7 +40,17 @@ export function applyEvent(msg: Msg, ev: ChatEvent): Msg {
         ...msg,
         parts: msg.parts.map((p) =>
           p.type === "tool" && p.tool.id === ev.id
-            ? { ...p, tool: { ...p.tool, status: "waiting", summary: ev.summary, risk: ev.risk, startedAt: undefined } }
+            ? {
+                ...p,
+                tool: {
+                  ...p.tool,
+                  status: "waiting",
+                  summary: ev.summary,
+                  risk: ev.risk,
+                  preview: ev.preview ?? p.tool.preview,
+                  startedAt: undefined,
+                },
+              }
             : p
         ),
       };
@@ -106,12 +117,26 @@ export function restore(msgs: StoredMessage[]): Msg[] {
       // usage 落库在 meta 里：刷新后历史消息仍显示 token 用量
       const u = m.meta?.usage as Msg["usage"] | undefined;
       if (u && typeof u === "object") msg.usage = u;
+      // 思考内容随 assistant 消息落库（meta.reasoning）；刷新后放回 ThinkingBlock，
+      // 顺序与实时流一致：先思考、再正文、最后工具卡。默认保持折叠。
+      const reasoning = m.meta?.reasoning;
+      if (typeof reasoning === "string" && reasoning.trim()) {
+        msg.parts.push({ type: "thinking", text: reasoning });
+      }
       if (m.content.trim()) msg.parts.push({ type: "text", text: m.content });
-      const tcs = (m.meta?.tool_calls as Array<{ id: string; name: string; args: string }> | undefined) ?? [];
+      const tcs = (m.meta?.tool_calls as Array<{
+        id: string; name: string; args?: string; args_preview?: string;
+      }> | undefined) ?? [];
       for (const tc of tcs) {
         msg.parts.push({
           type: "tool",
-          tool: { id: tc.id, name: tc.name, input: safeJson(tc.args || "{}"), status: "completed" },
+          tool: {
+            id: tc.id,
+            name: tc.name,
+            // 新会话存全文 + 预览；旧会话只有截断的 args，必须向后兼容。
+            input: safeJson(tc.args_preview ?? tc.args ?? "{}"),
+            status: "completed",
+          },
         });
       }
       out.push(msg);

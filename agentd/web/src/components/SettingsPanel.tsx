@@ -47,6 +47,16 @@ const RISK_LABEL: Record<string, string> = {
   danger: "危险",
 };
 
+/** agent 配置块的默认值（与后端 DEFAULTS.agent 对齐）：局部编辑时保持其余字段不丢。 */
+const AGENT_DEFAULTS = {
+  max_tool_retries: 2,
+  max_tool_chain_depth: 20,
+  max_turn_seconds: 900,
+  max_llm_seconds: 180,
+  max_turn_tokens: 0,
+  repeat_tool_limit: 3,
+};
+
 /** memory 配置块的默认值（与后端 DEFAULTS.memory 对齐）：局部编辑时保持其余字段不丢。 */
 const MEMORY_DEFAULTS = {
   auto_summarize: true,
@@ -114,6 +124,36 @@ const THEMES: Array<{ v: ThemePref; label: string; swatch: ReactNode }> = [
   },
 ];
 
+/** 数字设置项：统一 label / input / hint 结构，避免十余个字段各写一遍。 */
+function NumberField({
+  id, label, value, min, max, step = 1, onChange, hint,
+}: {
+  id?: string;
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step?: number;
+  onChange: (v: number) => void;
+  hint?: ReactNode;
+}) {
+  return (
+    <div className="field">
+      <label htmlFor={id}>{label}</label>
+      <input
+        id={id}
+        type="number"
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        onChange={(e) => onChange(Number(e.target.value))}
+      />
+      {hint && <p className="hint">{hint}</p>}
+    </div>
+  );
+}
+
 export function SettingsPanel({
   onClose,
   mock,
@@ -168,6 +208,25 @@ export function SettingsPanel({
   const loadSession = useAgentStore((s) => s.loadSession);
   const [compacting, setCompacting] = useState(false);
   const [compactMsg, setCompactMsg] = useState("");
+
+  /** 统一忙态 + 错误归一：去掉每个操作各写一遍 set/clear/finally。 */
+  const runTask = async (
+    setBusy: (v: boolean) => void,
+    setError: (v: string) => void,
+    fn: () => Promise<void>,
+    errorPrefix = "",
+    fallback = "操作失败",
+  ) => {
+    setBusy(true);
+    setError("");
+    try {
+      await fn();
+    } catch (e) {
+      setError(errorPrefix + ((e as Error).message || fallback));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const load = async () => {
     setLoadError("");
@@ -276,9 +335,7 @@ export function SettingsPanel({
       setCompactMsg("先开始一个会话再压缩");
       return;
     }
-    setCompacting(true);
-    setCompactMsg("");
-    try {
+    await runTask(setCompacting, setCompactMsg, async () => {
       const r = await compactSession(sessionId, 10);
       if (r.ok) {
         setCompactMsg(`已归档 ${r.archived_messages ?? 0} 条，保留最近 ${r.kept ?? 10} 条`);
@@ -286,11 +343,7 @@ export function SettingsPanel({
       } else {
         setCompactMsg(r.reason || "无需压缩");
       }
-    } catch (e) {
-      setCompactMsg((e as Error).message || "压缩失败");
-    } finally {
-      setCompacting(false);
-    }
+    }, "", "压缩失败");
   };
 
   /** 删除知识库条目：不可逆（无备份），必须二次确认。 */
@@ -307,19 +360,13 @@ export function SettingsPanel({
   };
 
   /** 立即写入记忆档案（不走「保存」按钮：人设/事实是独立文件，即时生效）。 */
-  const saveProfile = async () => {
+  const saveProfile = () => {
     if (!profileForm) return;
-    setProfileSaving(true);
-    setProfileMsg("");
-    try {
+    return runTask(setProfileSaving, setProfileMsg, async () => {
       const r = await putProfile(profileForm);
       setProfileForm({ user: r.user, facts: r.facts });
       setProfileMsg("已保存（下一轮对话生效）");
-    } catch (e) {
-      setProfileMsg((e as Error).message || "保存失败");
-    } finally {
-      setProfileSaving(false);
-    }
+    }, "", "保存失败");
   };
 
   const clearRule = async (scope: "deny" | "global" | `session:${string}`, tool = "") => {
@@ -384,68 +431,48 @@ export function SettingsPanel({
     setForm((f) => (f ? { ...f, llm: { ...f.llm, provider: id, base_url: p.base_url, model: p.model } } : f));
   };
 
-  const testConnection = async () => {
-    setTesting(true);
-    setTestResult("");
-    try {
-      const r = await api.post<{ ok: boolean; mode?: string; model?: string; error?: string }>(
-        "/api/llm/test"
-      );
-      if (r.ok) {
-        setTestResult(r.model ? `连接成功（${r.model}）` : "连接成功");
-      } else {
-        setTestResult(`连接失败：${r.error || "未知错误"}`);
-      }
-    } catch (e) {
-      setTestResult(`请求失败：${(e as Error).message || "未知错误"}`);
-    } finally {
-      setTesting(false);
-    }
-  };
+  const testConnection = () => runTask(setTesting, setTestResult, async () => {
+    const r = await api.post<{ ok: boolean; mode?: string; model?: string; error?: string }>(
+      "/api/llm/test"
+    );
+    setTestResult(r.ok ? (r.model ? `连接成功（${r.model}）` : "连接成功") : `连接失败：${r.error || "未知错误"}`);
+  }, "请求失败：", "未知错误");
 
-  const save = async () => {
-    setSaving(true);
-    setMsg("");
-    try {
-      await api.put("/api/settings", {
-        llm: form.llm,
-        permission_mode: form.permission_mode,
-        server: {
-          token: form.server?.token ?? "",
-          approval_timeout: Number(form.server?.approval_timeout ?? 120),
-          // MCP 列表必须一起提交：此前只发 token/approval_timeout，
-          // 在面板里改的 MCP 服务器会被静默丢弃（后端其实支持写 mcp）
-          mcp: form.server?.mcp ?? [],
-        },
-        mcp_client: form.mcp_client ?? { enabled: false, servers: [], timeout: 15 },
-        // 运行参数 / 上下文 / 记忆：面板里可调，必须一起提交（后端会做范围收敛）
-        agent: form.agent,
-        context: form.context,
-        memory: form.memory,
-        user_prefs: form.user_prefs ?? "",
-      });
-      // 只在用户真的改过令牌时才同步到本地：
-      // 未改动说明 form 里是后端回传的打码占位符，写入会把自己锁死（见 tokenDirty 注释）
-      let msg = "已保存";
-      if (tokenDirty) {
-        const t = (form.server?.token ?? "").trim();
-        if (t) {
-          setToken(t);
-        } else {
-          // 清空输入框：后端把空值当"不修改"（防止打码占位被写进去），服务端令牌保持不变；
-          // 本地凭据跟着保持不动，否则会出现"服务端有令牌、本地没有 → 全部 401"的错位
-          msg = "已保存（令牌未变更：面板清空不算清除，请在设备命令行执行 --clear-token 清除）";
-        }
-        setTokenDirty(false);
+  const save = () => runTask(setSaving, setMsg, async () => {
+    await api.put("/api/settings", {
+      llm: form.llm,
+      permission_mode: form.permission_mode,
+      server: {
+        token: form.server?.token ?? "",
+        approval_timeout: Number(form.server?.approval_timeout ?? 120),
+        // MCP 列表必须一起提交：此前只发 token/approval_timeout，
+        // 在面板里改的 MCP 服务器会被静默丢弃（后端其实支持写 mcp）
+        mcp: form.server?.mcp ?? [],
+      },
+      mcp_client: form.mcp_client ?? { enabled: false, servers: [], timeout: 15 },
+      // 运行参数 / 上下文 / 记忆：面板里可调，必须一起提交（后端会做范围收敛）
+      agent: form.agent,
+      context: form.context,
+      memory: form.memory,
+      user_prefs: form.user_prefs ?? "",
+    });
+    // 只在用户真的改过令牌时才同步到本地：
+    // 未改动说明 form 里是后端回传的打码占位符，写入会把自己锁死（见 tokenDirty 注释）
+    let msg = "已保存";
+    if (tokenDirty) {
+      const t = (form.server?.token ?? "").trim();
+      if (t) {
+        setToken(t);
+      } else {
+        // 清空输入框：后端把空值当"不修改"（防止打码占位被写进去），服务端令牌保持不变；
+        // 本地凭据跟着保持不动，否则会出现"服务端有令牌、本地没有 → 全部 401"的错位
+        msg = "已保存（令牌未变更：面板清空不算清除，请在设备命令行执行 --clear-token 清除）";
       }
-      setMsg(msg);
-      setTimeout(onClose, 800);
-    } catch (e) {
-      setMsg((e as Error).message || "保存失败");
-    } finally {
-      setSaving(false);
+      setTokenDirty(false);
     }
-  };
+    setMsg(msg);
+    setTimeout(onClose, 800);
+  }, "", "保存失败");
 
   return (
     <div className="overlay" onClick={onClose}>
@@ -566,6 +593,27 @@ export function SettingsPanel({
               }
             />
             <p className="hint">低 = 更稳定听话，高 = 更有创意</p>
+          </div>
+          <div className="field">
+            <label>思考内容回传</label>
+            <select
+              value={form.llm.reasoning_context ?? "auto"}
+              onChange={(e) =>
+                setForm((f) =>
+                  f
+                    ? { ...f, llm: { ...f.llm, reasoning_context: e.target.value as "auto" | "on" | "off" } }
+                    : f
+                )
+              }
+            >
+              <option value="auto">自动（按厂商协议）</option>
+              <option value="on">强制回传（自建中转）</option>
+              <option value="off">只保存，不回传</option>
+            </select>
+            <p className="hint">
+              思考内容始终会保存并在历史里显示；“回传”只影响下一次模型请求。
+              自动模式仅对 DeepSeek V4 工具轮和 Anthropic+LiteLLM 生效。
+            </p>
             <div className="llm-test-row">
               <button className="btn sm" onClick={() => void testConnection()} disabled={testing}>
                 {testing ? "测试中…" : "测试连接"}
@@ -610,96 +658,130 @@ export function SettingsPanel({
             />
             <p className="hint">只要此处非空，所有 /api 请求（含本机）都必须带 Authorization: Bearer &lt;令牌&gt;；面板里清空不算清除（避免误删），清除请在设备上执行 python -m agentd.main --clear-token。</p>
           </div>
-          <div className="field">
-            <label>审批超时（秒）</label>
-            <input
-              type="number"
-              min={5}
-              max={600}
-              value={form.server?.approval_timeout ?? 120}
-              onChange={(e) =>
-                setForm((f) =>
-                  f ? { ...f, server: { ...f.server, approval_timeout: Number(e.target.value) || 120 } } : f
-                )
-              }
-            />
-            <p className="hint">等待审批超过该时长自动拒绝（安全优先）</p>
-          </div>
+          <NumberField
+            label="审批超时（秒）"
+            value={form.server?.approval_timeout ?? 120}
+            min={5}
+            max={600}
+            onChange={(n) =>
+              setForm((f) => (f ? { ...f, server: { ...f.server, approval_timeout: n || 120 } } : f))
+            }
+            hint="等待审批超过该时长自动拒绝（安全优先）"
+          />
         </CollapsibleGroup>
 
         {/* 运行参数（此前只能在 config.json 里改） */}
-        <CollapsibleGroup title="运行参数" summary={`工具链 ${form.agent?.max_tool_chain_depth ?? 20} · 重试 ${form.agent?.max_tool_retries ?? 2}`}>
-          <div className="field">
-            <label htmlFor="cfg-chain-depth">工具调用链上限</label>
-            <input
-              id="cfg-chain-depth"
-              type="number"
-              min={3}
-              max={50}
-              value={form.agent?.max_tool_chain_depth ?? 20}
-              onChange={(e) =>
-                setForm((f) =>
-                  f ? { ...f, agent: { ...(f.agent ?? { max_tool_retries: 2, max_tool_chain_depth: 20 }), max_tool_chain_depth: Number(e.target.value) || 20 } } : f
-                )
-              }
-            />
-            <p className="hint">单次请求最多连续调用多少次工具（防死循环），3–50。</p>
-          </div>
-          <div className="field">
-            <label htmlFor="cfg-retries">只读工具失败重试次数</label>
-            <input
-              id="cfg-retries"
-              type="number"
-              min={0}
-              max={5}
-              value={form.agent?.max_tool_retries ?? 2}
-              onChange={(e) =>
-                setForm((f) =>
-                  f ? { ...f, agent: { ...(f.agent ?? { max_tool_retries: 2, max_tool_chain_depth: 20 }), max_tool_retries: Number(e.target.value) || 0 } } : f
-                )
-              }
-            />
-            <p className="hint">
-              仅对只读（safe）工具的瞬时失败生效；发短信/写文件/shell 等写操作绝不重试，避免重复副作用。
-            </p>
-          </div>
+        <CollapsibleGroup title="运行参数" summary={`工具链 ${form.agent?.max_tool_chain_depth ?? 20} · 重试 ${form.agent?.max_tool_retries ?? 2} · 单轮 ${form.agent?.max_turn_seconds ?? 900}s`}>
+          <NumberField
+            id="cfg-chain-depth"
+            label="工具调用链上限"
+            value={form.agent?.max_tool_chain_depth ?? 20}
+            min={3}
+            max={50}
+            onChange={(n) =>
+              setForm((f) =>
+                f ? { ...f, agent: { ...(f.agent ?? AGENT_DEFAULTS), max_tool_chain_depth: n || 20 } } : f
+              )
+            }
+            hint="单次请求最多连续调用多少次工具（防死循环），3–50。"
+          />
+          <NumberField
+            id="cfg-retries"
+            label="只读工具失败重试次数"
+            value={form.agent?.max_tool_retries ?? 2}
+            min={0}
+            max={5}
+            onChange={(n) =>
+              setForm((f) =>
+                f ? { ...f, agent: { ...(f.agent ?? AGENT_DEFAULTS), max_tool_retries: n || 0 } } : f
+              )
+            }
+            hint="仅对只读（safe）工具的瞬时失败生效；发短信/写文件/shell 等写操作绝不重试，避免重复副作用。"
+          />
+          <NumberField
+            id="cfg-turn-seconds"
+            label="单轮墙钟上限（秒）"
+            value={form.agent?.max_turn_seconds ?? 900}
+            min={0}
+            max={3600}
+            onChange={(n) =>
+              setForm((f) =>
+                f ? { ...f, agent: { ...(f.agent ?? AGENT_DEFAULTS), max_turn_seconds: n || 0 } } : f
+              )
+            }
+            hint="一次请求最多跑多久；0 = 不限制，手机端建议 900 秒。超时会自动停止并保留已有消息。"
+          />
+          <NumberField
+            id="cfg-llm-seconds"
+            label="单次模型响应上限（秒）"
+            value={form.agent?.max_llm_seconds ?? 180}
+            min={0}
+            max={600}
+            onChange={(n) =>
+              setForm((f) =>
+                f ? { ...f, agent: { ...(f.agent ?? AGENT_DEFAULTS), max_llm_seconds: n || 0 } } : f
+              )
+            }
+            hint="单次流式响应最多等多久；0 = 不限制。防止半开连接把整轮拖到墙钟上限。"
+          />
+          <NumberField
+            id="cfg-turn-tokens"
+            label="单轮 Token 上限"
+            value={form.agent?.max_turn_tokens ?? 0}
+            min={0}
+            max={1000000}
+            step={1000}
+            onChange={(n) =>
+              setForm((f) =>
+                f ? { ...f, agent: { ...(f.agent ?? AGENT_DEFAULTS), max_turn_tokens: n || 0 } } : f
+              )
+            }
+            hint="一轮对话（含多次工具循环）累计 token 超过即停止；0 = 不限制。"
+          />
+          <NumberField
+            id="cfg-repeat-limit"
+            label="连续重复工具调用上限"
+            value={form.agent?.repeat_tool_limit ?? 3}
+            min={0}
+            max={10}
+            onChange={(n) =>
+              setForm((f) =>
+                f ? { ...f, agent: { ...(f.agent ?? AGENT_DEFAULTS), repeat_tool_limit: n || 0 } } : f
+              )
+            }
+            hint="同一工具、同一参数连续超过多少次就拦截；0 = 关闭，默认 3。"
+          />
         </CollapsibleGroup>
 
         {/* 上下文与记忆 */}
-        <CollapsibleGroup title="上下文与记忆" summary={form.context?.budget_tokens ? `${form.context.budget_tokens} tokens` : "不限制预算"}>
-          <div className="field">
-            <label htmlFor="cfg-budget">记住多长的对话（0 = 不限，推荐留空）</label>
-            <input
-              id="cfg-budget"
-              type="number"
-              min={0}
-              max={200000}
-              step={1000}
-              value={form.context?.budget_tokens ?? 0}
-              onChange={(e) =>
-                setForm((f) =>
-                  f ? { ...f, context: { ...(f.context ?? { budget_tokens: 0, auto_compress: true, compress_threshold: 0.8 }), budget_tokens: Number(e.target.value) || 0 } } : f
-                )
-              }
-            />
-            <p className="hint">单位是 token（约 1.5 个汉字算 1 个）。留 0 交给程序自动判断；填小了会更容易忘记前文，填大了更耗 token 费用。</p>
-          </div>
-          <div className="field">
-            <label htmlFor="cfg-threshold">多满开始压缩（0.5～0.95，推荐 0.8）</label>
-            <input
-              id="cfg-threshold"
-              type="number"
-              min={0.5}
-              max={0.95}
-              step={0.05}
-              value={form.context?.compress_threshold ?? 0.8}
-              onChange={(e) =>
-                setForm((f) =>
-                  f ? { ...f, context: { ...(f.context ?? { budget_tokens: 0, auto_compress: true, compress_threshold: 0.8 }), compress_threshold: Number(e.target.value) || 0.8 } } : f
-                )
-              }
-            />
-          </div>
+        <CollapsibleGroup title="上下文与记忆" summary={form.context?.budget_tokens ? `${form.context.budget_tokens} tokens` : "自动（按模型窗口）"}>
+          <NumberField
+            id="cfg-budget"
+            label="记住多长的对话（0 = 自动）"
+            value={form.context?.budget_tokens ?? 0}
+            min={0}
+            max={200000}
+            step={1000}
+            onChange={(n) =>
+              setForm((f) =>
+                f ? { ...f, context: { ...(f.context ?? { budget_tokens: 0, auto_compress: true, compress_threshold: 0.8 }), budget_tokens: n || 0 } } : f
+              )
+            }
+            hint="单位是 token（约 1.5 个汉字算 1 个）。留 0 按当前模型窗口的 75% 自动计算；填小了会更容易忘记前文，填大了更耗 token 费用。"
+          />
+          <NumberField
+            id="cfg-threshold"
+            label="多满开始压缩（0.5～0.95，推荐 0.8）"
+            value={form.context?.compress_threshold ?? 0.8}
+            min={0.5}
+            max={0.95}
+            step={0.05}
+            onChange={(n) =>
+              setForm((f) =>
+                f ? { ...f, context: { ...(f.context ?? { budget_tokens: 0, auto_compress: true, compress_threshold: 0.8 }), compress_threshold: n || 0.8 } } : f
+              )
+            }
+          />
           <div className="field">
             <label htmlFor="cfg-autocompress">
               <input
@@ -716,53 +798,44 @@ export function SettingsPanel({
             </label>
             <p className="hint">关闭后不做自动归档（仍会为不超窗口而裁剪上下文，但不写入长期记忆）。</p>
           </div>
-          <div className="field">
-            <label htmlFor="cfg-search-limit">每轮参考几条过往记忆（推荐 5）</label>
-            <input
-              id="cfg-search-limit"
-              type="number"
-              min={1}
-              max={20}
-              value={form.memory?.search_limit ?? 5}
-              onChange={(e) =>
-                setForm((f) =>
-                  f ? { ...f, memory: { ...(f.memory ?? MEMORY_DEFAULTS), search_limit: Number(e.target.value) || 5 } } : f
-                )
-              }
-            />
-            <p className="hint">每次回答前，从以前聊过的内容里挑几条最相关的塞给模型。条数越多越"记得住"，但更慢更贵。</p>
-          </div>
-          <div className="field">
-            <label htmlFor="cfg-summarize-turns">每聊几轮做一次小结（推荐 10）</label>
-            <input
-              id="cfg-summarize-turns"
-              type="number"
-              min={3}
-              max={50}
-              value={form.memory?.summarize_every_n_turns ?? 10}
-              onChange={(e) =>
-                setForm((f) =>
-                  f ? { ...f, memory: { ...(f.memory ?? MEMORY_DEFAULTS), summarize_every_n_turns: Number(e.target.value) || 10 } } : f
-                )
-              }
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="cfg-retention">记忆保留多久（天，0 = 永久）</label>
-            <input
-              id="cfg-retention"
-              type="number"
-              min={0}
-              max={3650}
-              value={form.memory?.retention_days ?? 90}
-              onChange={(e) =>
-                setForm((f) =>
-                  f ? { ...f, memory: { ...(f.memory ?? MEMORY_DEFAULTS), retention_days: Number(e.target.value) || 0 } } : f
-                )
-              }
-            />
-            <p className="hint">超过这个天数的聊天与记忆会在启动时自动清理。担心隐私就调小；想长期留底就填 0。</p>
-          </div>
+          <NumberField
+            id="cfg-search-limit"
+            label="每轮参考几条过往记忆（推荐 5）"
+            value={form.memory?.search_limit ?? 5}
+            min={1}
+            max={20}
+            onChange={(n) =>
+              setForm((f) =>
+                f ? { ...f, memory: { ...(f.memory ?? MEMORY_DEFAULTS), search_limit: n || 5 } } : f
+              )
+            }
+            hint={'每次回答前，从以前聊过的内容里挑几条最相关的塞给模型。条数越多越"记得住"，但更慢更贵。'}
+          />
+          <NumberField
+            id="cfg-summarize-turns"
+            label="每聊几轮做一次小结（推荐 10）"
+            value={form.memory?.summarize_every_n_turns ?? 10}
+            min={3}
+            max={50}
+            onChange={(n) =>
+              setForm((f) =>
+                f ? { ...f, memory: { ...(f.memory ?? MEMORY_DEFAULTS), summarize_every_n_turns: n || 10 } } : f
+              )
+            }
+          />
+          <NumberField
+            id="cfg-retention"
+            label="记忆保留多久（天，0 = 永久）"
+            value={form.memory?.retention_days ?? 90}
+            min={0}
+            max={3650}
+            onChange={(n) =>
+              setForm((f) =>
+                f ? { ...f, memory: { ...(f.memory ?? MEMORY_DEFAULTS), retention_days: n || 0 } } : f
+              )
+            }
+            hint="超过这个天数的聊天与记忆会在启动时自动清理。担心隐私就调小；想长期留底就填 0。"
+          />
           <div className="field">
             <label>立即压缩当前会话</label>
             <div className="row-btns">
@@ -805,10 +878,10 @@ export function SettingsPanel({
                   .filter((m) => m.command);
                 setForm((f) => (f ? { ...f, server: { ...f.server, mcp: rows } } : f));
               }}
-              placeholder={"本地demo | python3 | tests/mcp_demo_server.py\n文件系统 | npx | -y @modelcontextprotocol/server-filesystem /sdcard"}
+              placeholder={"本地demo | python3 | /workspace/tests/mcp_demo_server.py\n文件系统 | mcp-server-filesystem | /workspace"}
             />
             <p className="hint">
-              MCP 是通用工具协议（Linux 基金会托管）。每行一个：名称 | 命令 | 参数。保存重启后自动连接，其工具会出现在「手机能力」里（默认需审批）。
+              MCP 是通用工具协议（Linux 基金会托管）。每行一个：名称 | 命令 | 参数。APK 已内置 Node 22、Python 3.12 与 `mcp-server-filesystem`；文件系统示例不需要 npx。保存重启后自动连接，其工具会出现在「手机能力」里（默认需审批）。
             </p>
           </div>
         </CollapsibleGroup>
@@ -829,8 +902,37 @@ export function SettingsPanel({
               启用 MCP Client（让 PocketMind 调用外部 MCP Server）
             </label>
             <p className="hint">
-              服务器列表每行一个：名称 | 命令 | 参数。保存后需重启服务生效，连接成功后其工具会出现在「MCP 扩展」分组（默认需审批）。
+              服务器列表每行一个：名称 | 命令或 URL | 参数。原生 APK 支持 Streamable HTTP 的 `https://…/mcp` URL；stdio 命令会经 PRoot 的 Linux 环境启动；APK 已内置 Node 22/Python 3.12，`mcp-server-filesystem` 可直接用。保存后重启服务生效，工具会出现在「MCP 扩展」分组（默认需审批）。
             </p>
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() =>
+                setForm((f) => {
+                  if (!f) return f;
+                  const servers = f.mcp_client?.servers ?? [];
+                  if (servers.some((s) => s.command === "mcp-server-filesystem")) return f;
+                  return {
+                    ...f,
+                    mcp_client: {
+                      ...(f.mcp_client || {}),
+                      enabled: true,
+                      servers: [
+                        ...servers,
+                        {
+                          name: "filesystem",
+                          command: "mcp-server-filesystem",
+                          args: ["/workspace"],
+                          auto_connect: true,
+                        },
+                      ],
+                    },
+                  };
+                })
+              }
+            >
+              填入内置文件系统 MCP
+            </button>
             <textarea
               rows={3}
               value={(form.mcp_client?.servers ?? [])
@@ -853,9 +955,9 @@ export function SettingsPanel({
                   .filter((s) => s.command);
                 setForm((f) => (f ? { ...f, mcp_client: { ...(f.mcp_client || {}), servers: rows } } : f));
               }}
-              placeholder={"github | npx | -y @modelcontextprotocol/server-github"}
+              placeholder={"demo | https://example.com/mcp\n文件系统 | mcp-server-filesystem | /workspace"}
             />
-            <p className="hint">需先安装对应 MCP Server 依赖（如 npx 包），且外部服务器需可从手机访问。</p>
+            <p className="hint">HTTP URL 不需要安装；stdio 命令在 guest 里执行，命令与参数会在 Linux 环境中拼成一行。内置 `mcp-server-filesystem` 可直接用；npx 拉其他包仍需联网。</p>
           </div>
         </CollapsibleGroup>
 

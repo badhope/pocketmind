@@ -40,6 +40,10 @@ class JobAlarmReceiver : BroadcastReceiver() {
                 AgentLoop.appContext = { app }
                 val loop = AgentLoop(store, settings, approval)
                 val scheduler = NativeScheduler(app, store, loop)
+                // 闹钟冷启动也要有 run_id/seq 与事件落库；fire 会 await 到终态，
+                // 保持原有「跑完再排下一次」的顺序。
+                val runManager = RunManager(loop, store)
+                scheduler.useRunManager(runManager)
                 scheduler.fire(job)
                 // 触发后立即排下一次：闹钟是一次性的，不重排就只跑一次。
                 if (job.optString("trigger_type") != "date") {
@@ -47,6 +51,7 @@ class JobAlarmReceiver : BroadcastReceiver() {
                 } else {
                     store.updateJob(jobId, JSONObject().put("enabled", false))
                 }
+                runManager.shutdown()
             } catch (_: Exception) {
                 // 后台线程异常必须吞掉：崩溃会连带杀掉整个进程的闹钟接收能力。
             } finally {
