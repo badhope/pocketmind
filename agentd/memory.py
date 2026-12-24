@@ -58,6 +58,9 @@ class Store:
         # 捕获 → 直接 500。放宽到 30 秒，让正常写入排队完成而不是失败。
         await self._conn.execute(text("PRAGMA busy_timeout=30000"))
         await self._migrate()
+        # 事件日志是“断线重放”的短期数据，不是审计档案：启动时顺手清掉 7 天前的，
+        # 避免手机上 SQLite 被历史流式 token 无限撑大。
+        await self.prune_run_events()
         self._secure_files()
 
     def _secure_files(self) -> None:
@@ -144,6 +147,30 @@ class Store:
                 created_at REAL NOT NULL
             )
             """
+        ))
+        # Run 事件日志：SSE 断线后按 (run_id, seq) 重放，不依赖进程内队列。
+        # 事件正文与消息一样含隐私，和 agent.db 同库同权限；只保留最近 7 天。
+        await c.execute(text(
+            """
+            CREATE TABLE IF NOT EXISTS run_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL,
+                session_id TEXT NOT NULL DEFAULT '',
+                seq INTEGER NOT NULL,
+                event TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                UNIQUE(run_id, seq)
+            )
+            """
+        ))
+        await c.execute(text(
+            "CREATE INDEX IF NOT EXISTS idx_run_events_run ON run_events(run_id, seq)"
+        ))
+        await c.execute(text(
+            "CREATE INDEX IF NOT EXISTS idx_run_events_session ON run_events(session_id)"
+        ))
+        await c.execute(text(
+            "CREATE INDEX IF NOT EXISTS idx_run_events_created ON run_events(created_at)"
         ))
         await c.commit()
         await self._init_fts()
@@ -304,6 +331,8 @@ class Store:
                 await self._conn.execute(text("DELETE FROM messages WHERE session_id=:s"), {"s": sid})
                 await self._conn.execute(text("DELETE FROM memory WHERE session_id=:s"), {"s": sid})
                 await self._conn.execute(text("DELETE FROM todos WHERE session_id=:s"), {"s": sid})
+                # 事件日志也含会话正文：删除会话必须一起删，否则重放接口会泄漏已删内容。
+                await self._conn.execute(text("DELETE FROM run_events WHERE session_id=:s"), {"s": sid})
                 if self._fts:
                     await self._conn.execute(text("DELETE FROM memories_fts WHERE session_id=:s"), {"s": sid})
                 cur = await self._conn.execute(text("DELETE FROM sessions WHERE id=:s"), {"s": sid})
@@ -1116,6 +1145,93 @@ class Store:
             if len(out) >= max_words:
                 break
         return out
+
+    # ---------- Run 事件日志 ----------
+    async def add_run_events(
+        self, run_id: str, session_id: str, events: list[dict], created_at: float | None = None
+    ) -> None:
+        """批量写入一次 run 的事件；INSERT OR IGNORE 保证重试幂等。
+
+        调用方按 seq 已排序并做过去重，这里不再重新装饰事件。批量提交而不是每条
+        commit，避免流式 token 每来一块就 fsync 一次。
+        """
+        if not events:
+            return
+        assert self._conn is not None
+        t = _now() if created_at is None else created_at
+        rows = []
+        for ev in events:
+            seq = ev.get("seq")
+            if not isinstance(seq, int):
+                continue
+            rows.append({
+                "r": run_id,
+                "s": session_id,
+                "q": seq,
+                "e": json.dumps(ev, ensure_ascii=False, separators=(",", ":")),
+                "t": t,
+            })
+        if not rows:
+            return
+        async with self._write_lock:
+            await self._conn.execute(text(
+                "INSERT OR IGNORE INTO run_events(run_id, session_id, seq, event, created_at) "
+                "VALUES (:r,:s,:q,:e,:t)"
+            ), rows)
+            await self._conn.commit()
+
+    async def get_run_events(self, run_id: str, after: int = 0) -> list[dict]:
+        """按 seq 升序返回 ``after`` 之后的事件；坏 JSON 跳过而不是让重放 500。"""
+        assert self._conn is not None
+        rows = (await self._conn.execute(text(
+            "SELECT seq, event FROM run_events WHERE run_id=:r AND seq>:a ORDER BY seq ASC"
+        ), {"r": run_id, "a": max(0, int(after))})).fetchall()
+        out: list[dict] = []
+        for r in rows:
+            try:
+                ev = json.loads(r._mapping["event"])
+            # aqg: top-level boundary —— 单条事件损坏不应让整次重放失败
+            except Exception:  # noqa: BLE001
+                logger.warning("run_events 坏 JSON，已跳过: run=%s seq=%s", run_id, r._mapping["seq"])
+                continue
+            if isinstance(ev, dict):
+                out.append(ev)
+        return out
+
+    async def get_run_status(self, run_id: str) -> dict | None:
+        """不读全量事件，只看最后一条判断 run 是否已终态。"""
+        assert self._conn is not None
+        row = (await self._conn.execute(text(
+            "SELECT seq, session_id, event FROM run_events WHERE run_id=:r "
+            "ORDER BY seq DESC LIMIT 1"
+        ), {"r": run_id})).first()
+        if row is None:
+            return None
+        m = row._mapping
+        try:
+            last = json.loads(m["event"])
+        # aqg: top-level boundary —— 坏尾事件视为中断，不让状态接口 500
+        except Exception:  # noqa: BLE001
+            last = {}
+        typ = str(last.get("type") or "")
+        status = "done" if typ == "done" else "error" if typ == "error" else "interrupted"
+        return {
+            "run_id": run_id,
+            "session_id": str(m["session_id"] or ""),
+            "last_seq": int(m["seq"]),
+            "status": status,
+            "terminal": typ in ("done", "error"),
+        }
+
+    async def prune_run_events(self, retention_seconds: int = 7 * 24 * 3600) -> int:
+        """删除超过保留期的事件日志；返回删除行数。"""
+        assert self._conn is not None
+        cutoff = _now() - max(0, retention_seconds)
+        cur = await self._conn.execute(
+            text("DELETE FROM run_events WHERE created_at < :c"), {"c": cutoff}
+        )
+        await self._conn.commit()
+        return int(cur.rowcount or 0)
 
     async def close(self) -> None:
         try:

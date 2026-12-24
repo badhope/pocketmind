@@ -91,6 +91,8 @@ export interface LlmSettings {
   model: string;
   temperature: number;
   max_tokens: number;
+  /** auto = 按厂商协议；on = 强制回传 thinking；off = 仅存历史不回传 */
+  reasoning_context?: "auto" | "on" | "off";
 }
 
 export interface AppSettings {
@@ -114,6 +116,10 @@ export interface AppSettings {
   agent?: {
     max_tool_retries: number;
     max_tool_chain_depth: number;
+    max_turn_seconds?: number;
+    max_llm_seconds?: number;
+    max_turn_tokens?: number;
+    repeat_tool_limit?: number;
   };
   // 上下文预算与压缩
   context?: {
@@ -177,6 +183,7 @@ export interface ToolInfo {
   summary: string;
   timeout: number;
   group: string;
+  parallel_safe?: boolean;
 }
 
 /** 任务清单条目（todo_write 工具维护，随 SSE todo 事件刷新）。 */
@@ -193,12 +200,28 @@ export interface TokenUsage {
   estimated?: boolean;
 }
 
-export type ChatEvent =
+/** 一次 run 的轻量状态（不返回正文）。 */
+export interface RunInfo {
+  run_id: string;
+  session_id: string;
+  last_seq: number;
+  status: "running" | "done" | "error" | "interrupted" | "replayed" | string;
+  terminal: boolean;
+}
+
+/** 当前会话进行中的 run；刷新/重连时用来恢复事件流。 */
+export const getActiveRun = (sessionId: string) =>
+  api.get<RunInfo>(`/api/runs/active?session_id=${encodeURIComponent(sessionId)}`);
+/** 按 run_id 查状态（活动 run 或已结束 run）。 */
+export const getRun = (runId: string) =>
+  api.get<RunInfo>(`/api/runs/${encodeURIComponent(runId)}`);
+
+export type ChatEvent = { run_id?: string; seq?: number } & (
   | { type: "session"; session_id: string }
   | { type: "text"; text: string }
   | { type: "thinking"; text: string }
-  | { type: "tool_start"; id: string; name: string; input: unknown }
-  | { type: "approval"; id: string; name: string; summary: string; risk: string }
+  | { type: "tool_start"; id: string; name: string; input: unknown; preview?: string; parallel?: boolean }
+  | { type: "approval"; id: string; name: string; summary: string; risk: string; preview?: string }
   | {
       type: "tool_update";
       id: string;
@@ -206,6 +229,10 @@ export type ChatEvent =
       status: "completed" | "failed" | "denied";
       result: Record<string, unknown>;
       undoable?: boolean;
+      truncated?: boolean;
+      output_chars?: number;
+      parallel?: boolean;
+      duration_ms?: number;
     }
   | { type: "queued"; message: string }
   // 任务清单更新（todo_write）：整表覆盖
@@ -213,7 +240,8 @@ export type ChatEvent =
   // Plan 模式：模型给出执行计划，等待用户批准（随后 done 的 stop_reason="plan" 表示本轮就此停住）
   | { type: "plan"; plan: string; tool_calls: Array<{ name: string; arguments: unknown }> }
   | { type: "done"; stop_reason: string; usage?: TokenUsage }
-  | { type: "error"; message: string };
+  | { type: "error"; message: string }
+);
 
 /** 审批决策：一次 / 本会话始终 / 全局始终 / 一次拒绝 / 全局始终拒绝。 */
 export type ApprovalDecision =
@@ -323,6 +351,332 @@ export interface StatsPayload {
 }
 export const getStats = () => api.get<StatsPayload>("/api/stats");
 
+/** 开发工作区：文件树 / 读写 / 预览 / 搜索 / 命令台。 */
+export interface WorkspaceRoot {
+  path: string;
+  label: string;
+}
+export interface ApprovalAuditItem {
+  ts: number;
+  session: string;
+  call: string;
+  tool: string;
+  risk: string;
+  decision: string;
+  timeout_s?: number;
+}
+export interface WorkspaceInfo {
+  ok: boolean;
+  root: string;
+  roots: WorkspaceRoot[];
+  runtime: "termux" | "python" | string;
+  features: {
+    tree: boolean;
+    read: boolean;
+    write: boolean;
+    preview: boolean;
+    search: boolean;
+    exec: boolean;
+    git: boolean;
+    changes?: boolean;
+    tasks?: boolean;
+    locks?: boolean;
+    git_merge?: boolean;
+    git_blocks?: boolean;
+    pty?: boolean;
+    proot?: boolean;
+  };
+}
+export interface WorkspaceProotCheck {
+  name: string;
+  ok: boolean;
+  detail?: string;
+}
+export interface WorkspaceProotStatus {
+  available: boolean;
+  rootfs_ready: boolean;
+  rootfs_path: string;
+  rootfs_bytes: number;
+  bootstrap: "idle" | "running" | "done" | "failed" | string;
+  profile: string;
+  toolchain?: {
+    qwen?: string;
+    mcp_filesystem?: string;
+    node22?: boolean;
+  };
+  log: string;
+  last_test?: {
+    ok: boolean;
+    exit_code?: number;
+    checks?: WorkspaceProotCheck[];
+    output?: string;
+    error?: string;
+  } | null;
+  last_error: string;
+  updated_at: number;
+}
+export interface WorkspaceEntry {
+  name: string;
+  type: "dir" | "file" | "unknown";
+  size?: number | null;
+}
+export interface WorkspaceTree {
+  path: string;
+  entries: WorkspaceEntry[];
+  truncated?: boolean;
+}
+export interface WorkspaceFile {
+  path: string;
+  content: string;
+  size: number;
+  mtime: number;
+}
+export interface WorkspacePreview {
+  path: string;
+  changed: boolean;
+  diff: string;
+  truncated?: boolean;
+}
+export interface WorkspaceExec {
+  cwd: string;
+  command: string;
+  ok?: boolean;
+  exit_code?: number | null;
+  stdout?: string;
+  stderr?: string;
+  timed_out?: boolean;
+  truncated?: boolean;
+  error?: string;
+}
+export interface WorkspaceSearchHit {
+  path: string;
+  line: number;
+  text: string;
+}
+export interface WorkspaceSearch {
+  query: string;
+  root: string;
+  results: WorkspaceSearchHit[];
+  truncated?: boolean;
+}
+export interface WorkspaceGitFile {
+  path: string;
+  original_path?: string | null;
+  index: string;
+  worktree: string;
+  staged: boolean;
+  untracked: boolean;
+  unmerged: boolean;
+}
+export interface WorkspaceGitBranch {
+  name: string;
+  sha: string;
+  upstream: string;
+  current: boolean;
+}
+export interface WorkspaceGitStatus {
+  available: boolean;
+  cwd: string;
+  repo_root?: string;
+  branch?: string;
+  detached?: boolean;
+  commit?: string;
+  upstream?: string;
+  ahead?: number | null;
+  behind?: number | null;
+  clean?: boolean;
+  merging?: boolean;
+  merge_head?: string;
+  files?: WorkspaceGitFile[];
+  branches?: WorkspaceGitBranch[];
+  conflicts?: string[];
+  diffstat?: string;
+  message?: string;
+}
+export interface WorkspaceConflict {
+  path: string;
+  binary: boolean;
+  base: string;
+  ours: string;
+  theirs: string;
+  work: string;
+}
+export interface WorkspaceConflictBlock {
+  index: number;
+  ours: string;
+  base: string;
+  theirs: string;
+}
+export interface WorkspaceCheckpoint {
+  ref: string;
+  sha: string;
+  short: string;
+}
+export interface WorkspaceMergeResult {
+  ok: boolean;
+  branch?: string;
+  clean?: boolean;
+  conflicts?: string[];
+  stdout?: string;
+  stderr?: string;
+  state?: WorkspaceGitStatus;
+  output?: string;
+  checkpoint?: WorkspaceCheckpoint | null;
+}
+export interface WorkspaceChange {
+  id: string;
+  path: string;
+  kind: "overwrite" | "create" | "delete";
+  dir?: boolean;
+  backup?: string | null;
+  after_mtime?: number | null;
+  after_size?: number | null;
+  bytes?: number;
+  source?: string;
+  created_at: number;
+  undone?: boolean;
+}
+export interface WorkspaceTask {
+  id: string;
+  command: string;
+  cwd: string;
+  timeout: number;
+  status: "running" | "cancelling" | "done" | "failed" | "cancelled";
+  created_at: number;
+  started_at?: number;
+  ended_at?: number | null;
+  exit_code?: number | null;
+  stdout?: string;
+  stderr?: string;
+  error?: string;
+  timed_out?: boolean;
+  truncated?: boolean;
+  log_path?: string | null;
+}
+
+export const getApprovalAudit = (limit = 50) =>
+  api.get<{ count: number; items: ApprovalAuditItem[] }>(`/api/approvals/audit?limit=${limit}`);
+export const getWorkspaceInfo = () => api.get<WorkspaceInfo>("/api/workspace/info");
+export const getWorkspaceProot = () => api.get<WorkspaceProotStatus>("/api/workspace/proot");
+export const bootstrapWorkspaceProot = (profile: "minimal" | "full") =>
+  api.post<{ ok: boolean; bootstrap: string; profile: string }>(
+    "/api/workspace/proot/bootstrap", { profile }
+  );
+export const selfTestWorkspaceProot = () => api.get<WorkspaceProotStatus["last_test"]>("/api/workspace/proot/selftest");
+export const getWorkspaceTree = (path: string) =>
+  api.get<WorkspaceTree>(`/api/workspace/tree?path=${encodeURIComponent(path)}`);
+export const getWorkspaceFile = (path: string) =>
+  api.get<WorkspaceFile>(`/api/workspace/file?path=${encodeURIComponent(path)}`);
+export const previewWorkspaceFile = (path: string, content: string) =>
+  api.post<WorkspacePreview>("/api/workspace/preview", { path, content });
+export const putWorkspaceFile = (path: string, content: string, expectedMtime?: number | null) =>
+  api.put<{
+    ok: boolean;
+    path: string;
+    bytes: number;
+    mtime: number;
+    backup?: string | null;
+    change_id?: string | null;
+  }>("/api/workspace/file", { path, content, expected_mtime: expectedMtime ?? null });
+export const searchWorkspace = (q: string, path: string, caseSensitive = false) =>
+  api.get<WorkspaceSearch>(
+    `/api/workspace/search?q=${encodeURIComponent(q)}&path=${encodeURIComponent(path)}&case_sensitive=${caseSensitive ? "true" : "false"}`
+  );
+export const execWorkspace = (command: string, cwd: string, timeout = 60) =>
+  api.post<WorkspaceExec>("/api/workspace/exec", { command, cwd, timeout });
+export const makeWorkspaceDir = (path: string) =>
+  api.post<{ ok: boolean; path: string }>("/api/workspace/mkdir", { path });
+export const renameWorkspace = (fromPath: string, toPath: string) =>
+  api.post<{ ok: boolean; from: string; to: string }>("/api/workspace/rename", {
+    from_path: fromPath,
+    to_path: toPath,
+  });
+export const deleteWorkspaceFile = (path: string) =>
+  api.del<{
+    ok: boolean;
+    deleted: string;
+    type: string;
+    backup?: string | null;
+    change_id?: string | null;
+  }>(`/api/workspace/file?path=${encodeURIComponent(path)}`);
+export const getWorkspaceGitStatus = (cwd: string) =>
+  api.get<WorkspaceGitStatus>(`/api/workspace/git/status?cwd=${encodeURIComponent(cwd)}`);
+export const cloneWorkspaceRepo = (url: string, target: string, branch?: string) =>
+  api.post<WorkspaceGitStatus & { cloned: string; url: string }>("/api/workspace/git/clone", {
+    url, target, branch: branch || null,
+  });
+export const pullWorkspaceRepo = (cwd: string) =>
+  api.post<{ ok: boolean; merge_status?: string; message?: string; state: WorkspaceGitStatus }>(
+    "/api/workspace/git/pull", { cwd }
+  );
+export const initWorkspaceGit = (cwd: string) =>
+  api.post<WorkspaceGitStatus>("/api/workspace/git/init", { cwd });
+export const checkoutWorkspaceBranch = (cwd: string, branch: string, create = false) =>
+  api.post<{ ok: boolean; branch: string; changed: boolean }>("/api/workspace/git/checkout", {
+    cwd, branch, create,
+  });
+export const commitWorkspaceChanges = (cwd: string, message: string, all = true) =>
+  api.post<{ ok: boolean; commit: string; state: WorkspaceGitStatus }>("/api/workspace/git/commit", {
+    cwd, message, all,
+  });
+export const previewWorkspaceMerge = (cwd: string, branch: string) =>
+  api.post<WorkspaceMergeResult>("/api/workspace/git/merge/preview", { cwd, branch });
+export const abortWorkspaceMerge = (cwd: string) =>
+  api.post<{ ok: boolean; checkpoint?: WorkspaceCheckpoint | null; state: WorkspaceGitStatus }>(
+    "/api/workspace/git/merge/abort", { cwd }
+  );
+export const commitWorkspaceMerge = (cwd: string, message: string) =>
+  api.post<WorkspaceMergeResult>("/api/workspace/git/merge/commit", { cwd, message });
+export const getWorkspaceMergeCheckpoint = (cwd: string) =>
+  api.get<{ ok: boolean; checkpoint?: WorkspaceCheckpoint | null }>(
+    `/api/workspace/git/merge/checkpoint?cwd=${encodeURIComponent(cwd)}`
+  );
+export const undoWorkspaceMerge = (cwd: string) =>
+  api.post<{ ok: boolean; checkpoint?: WorkspaceCheckpoint | null; state: WorkspaceGitStatus }>(
+    "/api/workspace/git/merge/undo", { cwd }
+  );
+export const getWorkspaceConflicts = (cwd: string) =>
+  api.get<{ items: WorkspaceConflict[]; count: number }>(
+    `/api/workspace/git/conflicts?cwd=${encodeURIComponent(cwd)}`
+  );
+export const resolveWorkspaceConflict = (
+  cwd: string, path: string, strategy: "ours" | "theirs" | "manual", content?: string
+) =>
+  api.post<{ ok: boolean; path: string; remaining: string[]; state: WorkspaceGitStatus }>(
+    "/api/workspace/git/conflicts/resolve", { cwd, path, strategy, content }
+  );
+export const getWorkspaceConflictBlocks = (cwd: string, path: string) =>
+  api.get<{ path: string; binary: boolean; blocks: WorkspaceConflictBlock[]; count: number }>(
+    `/api/workspace/git/conflicts/blocks?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(path)}`
+  );
+export const resolveWorkspaceConflictBlocks = (
+  cwd: string, path: string, choices: Array<{ index: number; side: "ours" | "theirs" | "base" | "manual"; content?: string }>
+) =>
+  api.post<{ ok: boolean; path: string; remaining: string[]; state: WorkspaceGitStatus }>(
+    "/api/workspace/git/conflicts/blocks/resolve", { cwd, path, choices }
+  );
+export const getWorkspaceChanges = (limit = 50, includeUndone = false) =>
+  api.get<{ items: WorkspaceChange[] }>(
+    `/api/workspace/changes?limit=${limit}&include_undone=${includeUndone ? "true" : "false"}`
+  );
+export const undoAllWorkspaceChanges = () =>
+  api.post<{ ok: boolean; restored: number; failed: number; results: Array<{ id: string; path: string; ok: boolean; error?: string }> }>(
+    "/api/workspace/changes/undo-all", {}
+  );
+
+export const undoWorkspaceChange = (changeId: string) =>
+  api.post<{ ok?: boolean; restored?: string; kind?: string; error?: string }>(
+    `/api/workspace/changes/${encodeURIComponent(changeId)}/undo`
+  );
+export const startWorkspaceTask = (command: string, cwd: string, timeout = 300) =>
+  api.post<WorkspaceTask & { ok: boolean }>("/api/workspace/tasks", { command, cwd, timeout });
+export const getWorkspaceTasks = (limit = 20) =>
+  api.get<{ items: WorkspaceTask[] }>(`/api/workspace/tasks?limit=${limit}`);
+export const cancelWorkspaceTask = (taskId: string) =>
+  api.post<{ ok?: boolean; id?: string; status?: string; error?: string }>(
+    `/api/workspace/tasks/${encodeURIComponent(taskId)}/cancel`
+  );
+
 /** 带 HTTP 状态码的错误：调用方要能区分「401 需要令牌」与一般失败。 */
 export class ApiError extends Error {
   readonly status: number;
@@ -382,7 +736,8 @@ export const api = {
     sessionId: string,
     message: string,
     onEvent: (ev: ChatEvent) => void,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    onRunId?: (runId: string) => void
   ): Promise<void> {
     // 注意：聊天是一次性 POST，网络错误时不能自动重连（否则会重复发送用户消息）。
     // 因此 onerror 一律抛错终止重连；正常流结束由 onclose 收尾。
@@ -402,6 +757,9 @@ export const api = {
           }
           throw new Error(msg);
         }
+        // 后端在响应头就给出 run_id：即使第一帧还没到就断线，前端也能续传。
+        const rid = res.headers.get("x-run-id");
+        if (rid) onRunId?.(rid);
       },
       onmessage(ev) {
         // ev.data 即 SSE data: 后的原文，逐帧 JSON 解析后分发
@@ -419,5 +777,44 @@ export const api = {
         // 服务端正常关闭流：无需额外动作，外层 finally 兜底标记消息完成
       },
     });
+  },
+
+  /** GET 重放/续传一次 run 的事件；after 是客户端最后消费的 seq。 */
+  async sseRun(
+    runId: string,
+    after: number,
+    onEvent: (ev: ChatEvent) => void,
+    signal?: AbortSignal
+  ): Promise<void> {
+    await fetchEventSource(
+      `/api/runs/${encodeURIComponent(runId)}/events?after=${Math.max(0, after)}`,
+      {
+        method: "GET",
+        headers: headers({ "Last-Event-ID": String(Math.max(0, after)) }),
+        signal,
+        async onopen(res) {
+          if (!res.ok) {
+            let msg = `HTTP ${res.status}`;
+            try {
+              const j = await res.json();
+              msg = j?.detail || j?.error || msg;
+            } catch {
+              /* keep */
+            }
+            throw new Error(msg);
+          }
+        },
+        onmessage(ev) {
+          try {
+            onEvent(JSON.parse(ev.data) as ChatEvent);
+          } catch {
+            /* 忽略坏帧 */
+          }
+        },
+        onerror(err) {
+          throw err instanceof Error ? err : new Error("SSE 连接异常");
+        },
+      }
+    );
   },
 };
