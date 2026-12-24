@@ -86,6 +86,9 @@ DEFAULTS: dict[str, Any] = {
         "model": "",
         "temperature": 0.3,
         "max_tokens": 4096,
+        # auto = 仅 DeepSeek V4 工具轮 / Anthropic+LiteLLM 回传思考；
+        # on = 强制回传 reasoning_content（给自建中转等）；off = 从不回传。
+        "reasoning_context": "auto",
     },
     # auto = 全放行（不推荐） | approve = 写操作与危险操作需确认（推荐） | chat = 纯聊天（不调用工具）
     "permission_mode": "approve",
@@ -135,6 +138,10 @@ DEFAULTS: dict[str, Any] = {
     "agent": {
         "max_tool_retries": 2,          # 只读(safe)工具瞬时失败后的最大重试次数；写/危险工具绝不重试
         "max_tool_chain_depth": 20,     # 单次请求最大工具调用链长度（防死循环）
+        "max_turn_seconds": 900,        # 单轮墙钟上限（15 分钟；0 = 不限制，手机端不建议）
+        "max_llm_seconds": 180,         # 单次模型流式响应上限（0 = 不限制；防止半开连接挂死）
+        "max_turn_tokens": 0,           # 单轮累计 token 上限（0 = 不限制；跨多轮 tool loop 累计）
+        "repeat_tool_limit": 3,         # 连续相同工具调用允许次数；超过即拦截，0 = 关闭
     },
     # 【可配置】context：LLM 上下文 Token 预算控制
     "context": {
@@ -191,6 +198,42 @@ class AgentSettings(BaseModel):
     """Agent 执行配置"""
     max_tool_retries: int = 2
     max_tool_chain_depth: int = 20
+    max_turn_seconds: int = 900
+    max_llm_seconds: int = 180
+    max_turn_tokens: int = 0
+    repeat_tool_limit: int = 3
+
+    @field_validator("max_turn_seconds", mode="before")
+    @classmethod
+    def _clamp_turn_seconds(cls, v):
+        try:
+            return max(0, min(3600, int(v)))
+        except (TypeError, ValueError):
+            return 900
+
+    @field_validator("max_llm_seconds", mode="before")
+    @classmethod
+    def _clamp_llm_seconds(cls, v):
+        try:
+            return max(0, min(600, int(v)))
+        except (TypeError, ValueError):
+            return 180
+
+    @field_validator("max_turn_tokens", mode="before")
+    @classmethod
+    def _clamp_turn_tokens(cls, v):
+        try:
+            return max(0, min(1_000_000, int(v)))
+        except (TypeError, ValueError):
+            return 0
+
+    @field_validator("repeat_tool_limit", mode="before")
+    @classmethod
+    def _clamp_repeat_limit(cls, v):
+        try:
+            return max(0, min(10, int(v)))
+        except (TypeError, ValueError):
+            return 3
 
     @field_validator("max_tool_retries", mode="before")
     @classmethod
@@ -258,6 +301,13 @@ class LLMSettings(BaseModel):
     model: str = ""
     temperature: float = 0.3
     max_tokens: int = 4096
+    reasoning_context: str = "auto"
+
+    @field_validator("reasoning_context", mode="before")
+    @classmethod
+    def _normalize_reasoning_context(cls, v):
+        v = str(v or "auto").strip().lower()
+        return v if v in ("auto", "on", "off") else "auto"
 
     @field_validator("temperature", mode="before")
     @classmethod

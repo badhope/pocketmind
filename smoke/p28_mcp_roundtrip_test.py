@@ -76,6 +76,41 @@ async def run() -> int:
     finally:
         await client.close()
 
+    # 同一套官方 MCPClient 之上，验证多 Server Hub 只做路由/前缀/结果归一化。
+    from agentd.mcp_client import MCPClientHub
+
+    hub = MCPClientHub(
+        [{"name": "self", "command": sys.executable, "args": ["-m", "agentd.mcp_server"]}],
+        timeout=30,
+    )
+    try:
+        connected = await hub.connect_all()
+        check("MCP Hub 连接多 Server 成功", connected == 1, f"connected={connected}")
+        hub_tools = await hub.collect_tools()
+        check(
+            "Hub 工具名统一加 server 前缀",
+            bool(hub_tools) and all(str(t.get("name", "")).startswith("self.") for t in hub_tools),
+            str([t.get("name") for t in hub_tools[:3]]),
+        )
+        check("Hub 工具带 server 元数据",
+              bool(hub_tools) and all(t.get("server") == "self" for t in hub_tools))
+        check("Hub 可按 server 取工具名", "get_battery" in hub.tool_names("self"))
+        res = await hub.call("self.get_battery", {})
+        check("Hub 路由到指定 Server 并归一化结果", "ok" in res or "error" in res, str(res)[:200])
+        check("Hub 状态查询可用", set(hub.status()) == {"self"}, str(hub.status()))
+    finally:
+        await hub.close_all()
+
+    # server.mcp 旧配置走 extra_servers，不应被 mcp_client.enabled=false 挡住。
+    from agentd.mcp_client import init_mcp_client, shutdown_mcp_client
+
+    legacy = init_mcp_client(
+        {"enabled": False, "timeout": 30, "servers": []},
+        [{"name": "legacy", "command": sys.executable, "args": ["-m", "agentd.mcp_server"]}],
+    )
+    check("旧 server.mcp 配置可进入同一 Hub", legacy is not None and legacy.server_count == 1)
+    await shutdown_mcp_client()
+
     print(f"\n结果: {len(passed)} 通过 / {len(failed)} 失败")
     if failed:
         print("失败项：" + "；".join(failed))
