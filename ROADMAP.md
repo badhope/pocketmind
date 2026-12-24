@@ -47,7 +47,21 @@ listing them as "pending" would be dishonest.
 | `subagent` | Runs a second full agent loop with a narrow toolset; it is a context-saving feature, not a capability the phone lacks. | Not ported; the native engine runs the main loop only. |
 | Root-level shell | `run_shell` runs as the app uid by design; escalating would need a rooted device or a system app. | Use the `run_shell` you have, or a rooted Termux build. |
 
-## Later — beyond 1.3
+| SSE framing for task output | shipped | Both runtimes expose `/api/workspace/tasks/{id}/stream`; EventSource cannot send Bearer, so the UI keeps polling. |
+
+
+## Not planned — platform limits
+
+These are not backlog items. They cannot be done as a normal Android app, and
+listing them as "pending" would be dishonest.
+
+| Item | Why not | What to do instead |
+|---|---|---|
+| `set_wifi` in the native engine | Android 10 (API 29) removed the ability for third-party apps to toggle WiFi; `WifiManager.setWifiEnabled` returns false and `NETWORK_SETTINGS` is a system permission. | Use the system quick-settings tile, or the Termux build (which shells out to `termux-wifi-enable`). |
+| `tts_offline` (local Chinese TTS model) | Needs a sherpa-onnx model of several hundred MB; the 1.9 APK is 183MB and already spends 176MB on the offline dev toolchain. | Native `tts_speak` uses the system TTS engine; the Termux build ships the offline model. |
+| Root-level shell | `run_shell` runs as the app uid by design; escalating would need a rooted device or a system app. | Use the `run_shell` you have, or a rooted Termux build. |
+
+## Later — beyond 1.9
 
 | Item | Status | Notes |
 |---|---|---|

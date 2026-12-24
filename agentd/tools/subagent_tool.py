@@ -42,6 +42,7 @@ async def subagent(task: str, max_steps: int = 8) -> dict:
         task,
         ask_approval=ask,
         max_iters=max_steps or 8,
+        deadline=ctx.current_deadline.get(),
     )
 
 

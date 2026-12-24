@@ -67,28 +67,21 @@ Windows 上可以跑后端与测试（`web/start.sh`、`tests/*.sh` 需要 Git B
 typecheck + vitest + build + `dist/` 新鲜度校验。GitHub Actions 工作流已于 2026-10-18 移除，
 门禁改为本地/CI 自建流水线都可直接调用这个脚本。
 
-## 仓库与镜像（2026-11-03 起共 5 处）
+## 仓库与镜像（2026-12-05 起共 3 处）
 
-主仓库 `gitcode.com/badhope/pocketmind`（remote `origin`），镜像 4 处：
-Gitee `gitee.com/badhope/pocketmind`（remote `gitee`）、GitHub
-`X33834/pocketmind`（`gh-x33834`）、`Morningstar202604/pocketmind`（`gh-morningstar`）、
-`badhope/pocketmind`（`gh-badhope`）。五处内容应保持一致（同一 tree），
-**push 到 gitcode 后同步其余镜像**：`git push <remote> main --tags`（`latest` 标签需 `--force`）。
-GitHub 各账号的 PAT 由用户在会话中提供，未存入仓库配置——推送用一次性 URL 或凭据管理器；
-本机代理对 github.com 的 git TLS 持续拦截（schannel/openssl 均失败），但 api.github.com 的
-curl/urllib 可用。**GitHub 三仓的推送走 Git Data API**（blob→tree→commit→PATCH ref，
-脚本见会话记录 /tmp/gh_push2.py 模式；blob 内容寻址可安全重试）。因此 GitHub 镜像的
-提交 SHA 与本地不同（内容树一致，v1.4.0 已九项抽查验证），**下次 git push 会 non-fast-forward，
-需要 --force**；主发布提交在 gitcode/gitee 为本地 SHA（v1.4.0 = 3ab87db）。仓库内已无 `.github/workflows`。
+- 主仓库：`github.com/badhope/pocketmind`（remote `origin`），main 以它为准。
+- 镜像：Gitee `gitee.com/badhope/pocketmind`（remote `gitee`）、
+  GitCode `gitcode.com/badhope/pocketmind`（remote `gitcode`）。
+- 同步：`bash scripts/sync-remotes.sh --tags`。GitHub 走快进；Gitee / GitCode 允许
+  `--force-with-lease` 收敛历史，lease 失败即停止，不盲目覆盖。
+- 发布：`bash scripts/release.sh <version>`，三平台同一 tag、同一 Release 正文。
+- 凭据只从环境变量读取：`GH_BADHOPE_TOKEN` / `GITEE_TOKEN` / `GITCODE_TOKEN`，
+  不写进仓库、不写进任何文档。
 
 ## 版本
 
-- v1.4.0（2026-11-03）：**APK 独立运行（Kotlin 原生引擎）**。不装 Termux 即可用：
-  进程内 HTTP/SSE（导航许可 + cookie 会话）、SQLite、Agent 循环 + 审批（五决策 + 全局名单）、
-  26 个原生工具；run_shell/调度器/MCP 显式降级。前端 dist 随构建打进 APK assets
-  （syncWebDist 任务）。契约测试：termux/apk-shell 的 EngineContractTest（12 例，共 34 单测）。
-  构建注意：GRADLE_USER_HOME 用仓库 .gradle-home（用户级 init 脚本有 BOM 会挂）。
-- v1.3.0（2026-11-03）：首次运行引导向导、跨工具输出搜索（命中带 matched 类型）、
-  结构化工具结果查看器、导出 format_version、mypy 清零并入门禁。
+- v1.9.2（2026-11-25）：版本单源 1.9.2 / 192；补齐 `qwen_code` / `subagent`
+  原生工具注册；仓库身份收敛到三平台。
+- 构建注意：`GRADLE_USER_HOME` 用仓库 `.gradle-home`（用户级 init 脚本有 BOM 会挂）。
 - 门禁注意事项：本机代理 Fake-IP DNS 会把 example.com 解析到 198.18.0.32（保留段），
-  p13/p17 的 example.com 用例因此失败——属环境问题，非代码回归；其余套件全绿。
+  p13/p17 的 example.com 用例因此失败——属环境问题，非代码回归。

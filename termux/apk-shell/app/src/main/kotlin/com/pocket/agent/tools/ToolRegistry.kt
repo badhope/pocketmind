@@ -23,6 +23,7 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.speech.tts.TextToSpeech
 import android.widget.Toast
+import com.pocket.agent.runtime.NativeWorkspace
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -78,7 +79,8 @@ private fun isAndroidRuntime(): Boolean =
  * 再回退 PATH 是为了 Robolectric 单测能在 JVM（Windows/Linux/CI）上真实跑通——
  * 否则 `run_shell` 只能在真机验证，测试里全是 capability_unavailable。
  */
-private fun shellBinary(): String? {    for (p in arrayOf("/system/bin/sh", "/system/bin/bash")) {
+private fun shellBinary(): String? {
+    for (p in arrayOf("/system/bin/sh", "/system/bin/bash")) {
         val f = File(p)
         if (f.exists() && f.canExecute()) return p
     }
@@ -124,9 +126,30 @@ private fun asBool(v: Any?): Boolean = when (v) {
 object ToolRegistry {
 
     private val tools = ArrayList<ToolDef>()
+    /** 运行时注册的工具（MCP / qwen_code / subagent）：可按 group 整组卸载。 */
+    private val dynamic = mutableMapOf<String, ToolDef>()
 
-    fun all(): List<ToolDef> = tools
+    @Synchronized
+    fun all(): List<ToolDef> = tools.toList()
+
+    @Synchronized
     fun byName(name: String): ToolDef? = tools.firstOrNull { it.name == name }
+
+    /** 运行时注册/替换工具；同名内置工具会被覆盖，避免出现两个同名 schema。 */
+    @Synchronized
+    fun registerDynamic(tool: ToolDef) {
+        tools.removeAll { it.name == tool.name }
+        dynamic[tool.name] = tool
+        tools.add(tool)
+    }
+
+    /** 卸载某一组的运行时工具（如 MCP 断开、服务销毁），内置工具不受影响。 */
+    @Synchronized
+    fun removeDynamicGroup(group: String) {
+        val removed = dynamic.values.filter { it.group == group }
+        tools.removeAll(removed.toSet())
+        removed.forEach { dynamic.remove(it.name) }
+    }
 
     /** /api/tools 的 wire 格式（前端能力页契约）。 */
     fun listJson(): JSONArray {
@@ -142,10 +165,16 @@ object ToolRegistry {
         return arr
     }
 
-    /** LLM 的 tools schema（OpenAI function calling 格式）。 */
-    fun schemaJson(): JSONArray {
+    /**
+     * LLM 的 tools schema（OpenAI function calling 格式）。
+     *
+     * only 非空时只暴露指定工具：子代理必须用它做权限收窄，
+     * 否则「只读子代理」会拿到完整工具表，审批语义被绕过。
+     */
+    fun schemaJson(only: Set<String>? = null): JSONArray {
         val arr = JSONArray()
         all().forEach { t ->
+            if (only != null && t.name !in only) return@forEach
             arr.put(
                 JSONObject()
                     .put("type", "function")
@@ -174,66 +203,13 @@ object ToolRegistry {
 
     private val emptySchema = JSONObject().put("type", "object").put("properties", JSONObject())
 
+    /** 工作区工具复用 NativeWorkspace：同一套拒绝名单、变更备份和原子写。 */
+    private fun workspace(env: DeviceEnv) = NativeWorkspace(env.context)
+
+    private fun workspaceAbort(e: NativeWorkspace.WorkspaceException): Nothing =
+        throw ToolAbort(err(e.message ?: "工作区错误", "workspace_error").put("status", e.status))
+
     // ═══════════════ 文件（app 私有目录内，路径穿越不可能） ═══════════════
-
-    /**
-     * 文件工具的访问根 + 拒绝名单。
-     *
-     * 为什么要拒绝名单：`read_file`/`list_dir` 是 **safe 级**，永远不弹审批。
-     * 而应用的 `config.json`（含 LLM API Key）与 `rules.json` 就在同一个 filesDir 里。
-     * 没有这层时，一条被注入的短信/网页就能让模型静默读走 API Key，
-     * 内容随下一次 LLM 请求直接离开设备 —— 这是真实可复现的凭据外泄路径，
-     * 由 EngineContractTest 的 `read_file 不能读到 config_json` 用例锁定。
-     *
-     * Python 侧有同样一份（agentd/tools/files.py 的 _denied_dirs）。
-     */
-    private val DENIED_FILES = setOf(
-        "config.json",      // LLM API Key（明文）
-        "rules.json",       // 审批名单（含用户放行了哪些危险工具）
-        "pocketmind.db",    // 会话与消息原文
-        "rules.json.bak",
-    )
-    private val DENIED_DIRS = setOf(
-        "checkpoints",  // 撤销备份可能含任意原文件
-        "audit",        // 审批审计：只读元数据，但同样不该被模型/网页读走
-    )
-
-    private fun safeFile(env: DeviceEnv, path: String, forWrite: Boolean = false): File? {
-        val root = env.context.filesDir.canonicalFile
-        val f = File(root, path.trimStart('/')).canonicalFile
-        if (!f.path.startsWith(root.path)) return null
-        // 相对 root 的路径分量：拒绝名单按分量比对，避免 `./config.json`、
-        // `sub/../config.json` 这类等价写法绕过（canonical 已归一，这里只需比最终路径）。
-        val rel = f.path.removePrefix(root.path).trimStart(File.separatorChar)
-        if (rel.isEmpty()) return null
-        val first = rel.substringBefore(File.separatorChar)
-        if (first in DENIED_DIRS) return null
-        if (rel in DENIED_FILES) return null
-        // 写/删同样受限：否则先覆盖再读的迂回路径又回来了。
-        if (forWrite && first in DENIED_FILES) return null
-        return f
-    }
-
-    /**
-     * 覆盖/删除前把原文件复制到 checkpoints 目录，返回撤销凭证。
-     *
-     * 返回的对象由 AgentLoop 剥离出来登记（不进工具结果），与 Python 侧
-     * `_ckpt` 约定一致：前端收到 `undoable:true` 才显示「撤销此操作」。
-     * 备份失败返回 null 而不是抛错——备份是附加能力，不能因为它让主操作失败。
-     */
-    private fun backupForUndo(env: DeviceEnv, src: File, kind: String): JSONObject? {
-        return try {
-            val dir = File(env.context.filesDir, "checkpoints")
-            if (!dir.exists() && !dir.mkdirs()) return null
-            val name = "${System.currentTimeMillis()}_${java.util.UUID.randomUUID().toString().take(8)}_" +
-                src.name.take(60) + ".bak"
-            val dst = File(dir, name)
-            src.copyTo(dst, overwrite = true)
-            JSONObject().put("path", src.absolutePath).put("backup", dst.absolutePath).put("kind", kind)
-        } catch (_: Exception) {
-            null
-        }
-    }
 
     init {
         register(
@@ -241,17 +217,9 @@ object ToolRegistry {
                 "list_dir", "列出应用数据目录（或其子目录）的内容。", "safe", "列出目录", "files",
                 schema("path" to ("string" to false))
             ) { args, env ->
-                val dir = safeFile(env, optString(args, "path", ".")) ?: throw ToolAbort(err("路径越界"))
-                if (!dir.exists()) throw ToolAbort(err("目录不存在：${dir.name}"))
-                val arr = JSONArray()
-                dir.listFiles()?.sortedBy { it.name }?.forEach { f ->
-                    arr.put(
-                        JSONObject().put("name", f.name)
-                            .put("type", if (f.isDirectory) "dir" else "file")
-                            .put("size", if (f.isFile) f.length() else 0)
-                    )
-                }
-                JSONObject().put("path", dir.name).put("entries", arr).put("count", arr.length())
+                try {
+                    workspace(env).tree(optString(args, "path", "."))
+                } catch (e: NativeWorkspace.WorkspaceException) { workspaceAbort(e) }
             }
         )
         register(
@@ -259,11 +227,9 @@ object ToolRegistry {
                 "read_file", "读取应用数据目录下的一个文本文件（上限 200KB）。", "safe", "读取文件", "files",
                 schema("path" to ("string" to true))
             ) { args, env ->
-                val f = safeFile(env, optString(args, "path")) ?: throw ToolAbort(err("路径越界"))
-                if (!f.isFile) throw ToolAbort(err("文件不存在：${f.name}"))
-                val bytes = f.readBytes()
-                if (bytes.size > 200 * 1024) throw ToolAbort(err("文件超过 200KB，请用 download_file 或分段处理"))
-                JSONObject().put("path", f.name).put("content", String(bytes))
+                try {
+                    workspace(env).read(optString(args, "path"))
+                } catch (e: NativeWorkspace.WorkspaceException) { workspaceAbort(e) }
             }
         )
         register(
@@ -271,12 +237,10 @@ object ToolRegistry {
                 "write_file", "把文本写入应用数据目录（覆盖）。", "write", "写入文件", "files",
                 schema("path" to ("string" to true), "content" to ("string" to true))
             ) { args, env ->
-                val f = safeFile(env, optString(args, "path"), forWrite = true) ?: throw ToolAbort(err("路径越界"))
-                f.parentFile?.mkdirs()
-                val ckpt = if (f.isFile) backupForUndo(env, f, "overwrite") else null
-                f.writeText(optString(args, "content"))
-                JSONObject().put("ok", true).put("path", f.name).put("chars", f.length())
-                    .also { if (ckpt != null) it.put("_ckpt", ckpt) }
+                try {
+                    workspace(env).write(optString(args, "path"), optString(args, "content"), null)
+                        .put("chars", optString(args, "content").length)
+                } catch (e: NativeWorkspace.WorkspaceException) { workspaceAbort(e) }
             }
         )
         register(
@@ -284,11 +248,10 @@ object ToolRegistry {
                 "delete_file", "删除应用数据目录下的一个文件。", "danger", "删除文件", "files",
                 schema("path" to ("string" to true))
             ) { args, env ->
-                val f = safeFile(env, optString(args, "path"), forWrite = true) ?: throw ToolAbort(err("路径越界"))
-                if (!f.isFile) throw ToolAbort(err("文件不存在：${f.name}"))
-                val ckpt = backupForUndo(env, f, "restore")
-                JSONObject().put("ok", f.delete()).put("path", f.name)
-                    .also { if (ckpt != null) it.put("_ckpt", ckpt) }
+                try {
+                    val r = workspace(env).delete(optString(args, "path"))
+                    r.put("path", r.optString("deleted"))
+                } catch (e: NativeWorkspace.WorkspaceException) { workspaceAbort(e) }
             }
         )
         register(
@@ -299,7 +262,9 @@ object ToolRegistry {
                 val url = optString(args, "url")
                 val guard = SsrfGuard.check(url) ?: throw ToolAbort(err("URL 不合法：$url"))
                 val name = optString(args, "path", "download-${System.currentTimeMillis()}")
-                val f = safeFile(env, name, forWrite = true) ?: throw ToolAbort(err("路径越界"))
+                val f = try {
+                    workspace(env).fileForWrite(name)
+                } catch (e: NativeWorkspace.WorkspaceException) { workspaceAbort(e) }
                 val conn = guard.open()
                 conn.connectTimeout = 15000
                 conn.readTimeout = 60000
@@ -310,6 +275,100 @@ object ToolRegistry {
                 } finally {
                     conn.disconnect()
                 }
+            }
+        )
+
+        register(
+            ToolDef(
+                "edit_file", "精确替换文件中的一段文本；old_string 多处命中时必须加长上下文或 replace_all。", "write", "精确改文件", "files",
+                schema(
+                    "path" to ("string" to true),
+                    "old_string" to ("string" to true),
+                    "new_string" to ("string" to true),
+                    "replace_all" to ("boolean" to false),
+                    "expected_mtime" to ("integer" to false),
+                )
+            ) { args, env ->
+                try {
+                    workspace(env).edit(
+                        optString(args, "path"),
+                        optString(args, "old_string"),
+                        optString(args, "new_string"),
+                        asBool(args.opt("replace_all")),
+                        optInt(args, "expected_mtime", 0).takeIf { it > 0 }?.toLong(),
+                    )
+                } catch (e: NativeWorkspace.WorkspaceException) { workspaceAbort(e) }
+            }
+        )
+        register(
+            ToolDef(
+                "glob", "按 glob 模式列出工作区文件（如 **/*.kt）。", "safe", "文件模式匹配", "files",
+                schema("pattern" to ("string" to true), "path" to ("string" to false), "limit" to ("integer" to false))
+            ) { args, env ->
+                try {
+                    workspace(env).glob(optString(args, "pattern"), optString(args, "path", "."),
+                        optInt(args, "limit", 100))
+                } catch (e: NativeWorkspace.WorkspaceException) { workspaceAbort(e) }
+            }
+        )
+        register(
+            ToolDef(
+                "grep", "在工作区文本文件里按内容检索，返回路径、行号与片段。", "safe", "内容检索", "files",
+                schema(
+                    "query" to ("string" to true),
+                    "path" to ("string" to false),
+                    "case_sensitive" to ("boolean" to false),
+                )
+            ) { args, env ->
+                try {
+                    workspace(env).search(optString(args, "query"), optString(args, "path", "."),
+                        asBool(args.opt("case_sensitive")))
+                } catch (e: NativeWorkspace.WorkspaceException) { workspaceAbort(e) }
+            }
+        )
+
+        // ═══════════════ 工作区 Git：包装 NativeGit，不在工具层重写 Git ═══════════════
+
+        register(
+            ToolDef(
+                "git_status", "查看工作区 Git 状态、分支、未提交文件与冲突。", "safe", "Git 状态", "git",
+                schema("cwd" to ("string" to false))
+            ) { args, env ->
+                try { workspace(env).gitStatus(optString(args, "cwd", ".")) }
+                catch (e: NativeWorkspace.WorkspaceException) { workspaceAbort(e) }
+            }
+        )
+        register(
+            ToolDef(
+                "git_diff", "查看工作区 Git diff；staged=true 查看已暂存改动。", "safe", "Git diff", "git",
+                schema(
+                    "cwd" to ("string" to false),
+                    "staged" to ("boolean" to false),
+                    "max_chars" to ("integer" to false),
+                )
+            ) { args, env ->
+                try {
+                    workspace(env).gitDiff(optString(args, "cwd", "."), asBool(args.opt("staged")),
+                        optInt(args, "max_chars", 60000))
+                } catch (e: NativeWorkspace.WorkspaceException) { workspaceAbort(e) }
+            }
+        )
+        register(
+            ToolDef(
+                "git_log", "查看工作区最近的 Git 提交记录。", "safe", "Git 提交记录", "git",
+                schema("cwd" to ("string" to false), "limit" to ("integer" to false))
+            ) { args, env ->
+                try { workspace(env).gitLog(optString(args, "cwd", "."), optInt(args, "limit", 20)) }
+                catch (e: NativeWorkspace.WorkspaceException) { workspaceAbort(e) }
+            }
+        )
+        register(
+            ToolDef(
+                "git_commit", "把工作区全部改动暂存并提交（提交说明必填）。", "write", "Git 提交", "git",
+                schema("cwd" to ("string" to false), "message" to ("string" to true))
+            ) { args, env ->
+                try { workspace(env).gitCommit(optString(args, "cwd", "."), optString(args, "message")) }
+                catch (e: NativeWorkspace.WorkspaceException) { workspaceAbort(e) }
             }
         )
 
@@ -366,6 +425,15 @@ object ToolRegistry {
                 if (arr.length() > 50) throw ToolAbort(err("任务最多 50 条"))
                 env.storeRef().setTodos(env.sessionId, arr)
                 JSONObject().put("ok", true).put("count", arr.length())
+            }
+        )
+        register(
+            ToolDef(
+                "todo_read", "读取当前会话的任务清单。", "safe", "读取任务清单", "tasks",
+                emptySchema
+            ) { _, env ->
+                val items = env.storeRef().getTodos(env.sessionId)
+                JSONObject().put("ok", true).put("count", items.length()).put("todos", items)
             }
         )
         register(
@@ -644,6 +712,25 @@ object ToolRegistry {
                     )
                 }
                 JSONObject().put("ok", true).put("count", arr.length()).put("networks", arr)
+            }
+        )
+        register(
+            ToolDef(
+                "set_wifi", "打开或关闭 WiFi；Android 10+ 普通应用无权限，会返回明确不可用。", "write", "开关 WiFi", "phone",
+                schema("enabled" to ("boolean" to true))
+            ) { args, env ->
+                if (!args.has("enabled")) throw ToolAbort(err("enabled 必填"))
+                val enabled = asBool(args.opt("enabled"))
+                if (Build.VERSION.SDK_INT >= 29) {
+                    throw ToolAbort(unavailable("修改 WiFi 开关", "Android 10+ 禁止普通应用开关 WiFi，请下拉快捷开关手动操作"))
+                }
+                @Suppress("DEPRECATION")
+                val wm = env.context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                    ?: throw ToolAbort(err("WiFi 服务不可用"))
+                @Suppress("DEPRECATION")
+                val ok = wm.setWifiEnabled(enabled) || wm.isWifiEnabled == enabled
+                if (!ok) throw ToolAbort(err("系统拒绝修改 WiFi 开关（ROM 限制）", "permission_denied"))
+                JSONObject().put("ok", true).put("enabled", wm.isWifiEnabled)
             }
         )
         register(
