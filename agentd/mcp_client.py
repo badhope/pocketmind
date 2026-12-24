@@ -1,195 +1,113 @@
-"""MCP Client：让 PocketMind 作为 MCP Client 接入外部 MCP Server（双向 MCP 桥接）。
+"""MCP Client：让 PocketMind 作为 MCP Client 接入外部 MCP Server。
 
-与 mcp_server.py（暴露 PocketMind 工具给外部 Client）对应：
-- Server 角色：外部 Claude / Cline → PocketMind
-- Client 角色（本文件）：PocketMind → 外部 MCP Server（GitHub / Notion / Slack 等）
+1.9.3 起不再维护手写 `MCPClientWrapper`：`agentd.mcp.MCPClient`（官方 SDK
+`ClientSession` 的薄封装）已经负责 stdio 子进程、协议协商、超时和关闭。
+这里只保留两件事：
 
-配置方式（在 settings.mcp_client）：
-{
-  "mcp_client": {
-    "enabled": true,
-    "servers": [
-      {
-        "name": "github",
-        "command": "npx",
-        "args": ["-y", "@modelcontextprotocol/server-github"],
-        "env": {"GITHUB_PERSONAL_ACCESS_TOKEN": "ghp_xxx"},
-        "auto_connect": true
-      }
-    ],
-    "timeout": 15
-  }
-}
+- 多 Server 路由（`<server>.<tool>` → 对应连接）；
+- 把 SDK 的 `mcp_result` 归一化成内建工具常见的 `{ok, content}` 形状。
 
-工具发现：load_external_tools() 返回 Tool 对象列表，注册进 PocketMind 的工具注册中心。
+这样少约 100 行重复生命周期代码，也不会再出现“Wrapper 已 deprecated 却还在
+自己 `__aenter__/__aexit__`”的错位。
 """
 from __future__ import annotations
 
-import asyncio
 import logging
-import warnings
-from typing import Any
 
-from .mcp import tool_schema
+from .mcp import MCPClient
 
 logger = logging.getLogger(__name__)
 
 
-class MCPClientWrapper:
-    """单个 MCP Server 连接的封装（stdio 模式）。"""
-
-    def __init__(self, name: str, command: str, args: list[str], env: dict | None = None, timeout: int = 15):
-        warnings.warn(
-            "MCPClientWrapper is deprecated, use mcp.MCPClient instead",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        self.name = name
-        self.command = command
-        self.args = args
-        self.env = env or {}
-        self.timeout = timeout
-        # 已弃用的旧封装：session 类型由 connect() 运行期回填；
-        # mcp SDK 存根缺陷（__aenter__ 返回值声明错误），用 Any 规避联合/None 误报
-        self._session: Any = None
-        self._tools_cache: list[dict] = []
-
-    async def connect(self) -> bool:
-        """尝试连接 MCP Server。失败返回 False（连接失败不阻塞启动）。"""
-        try:
-            from mcp import ClientSession
-            from mcp.client.stdio import StdioServerParameters, stdio_client
-
-            params = StdioServerParameters(command=self.command, args=self.args, env=self.env or None)
-            self._stdio_ctx = stdio_client(params)
-            read, write = await self._stdio_ctx.__aenter__()
-            self._session = ClientSession(read, write)
-            await self._session.__aenter__()
-            await self._session.initialize()
-            logger.info("MCP 客户端已连接：%s", self.name)
-            return True
-        except Exception as exc:
-            logger.warning("MCP 客户端连接失败 [%s]（%s）—— 未安装或配置错误", self.name, exc)
-            self._session = None
-            return False
-
-    async def list_tools(self) -> list[dict]:
-        """拉取 Server 暴露的工具列表。"""
-        if self._session is None:
-            return self._tools_cache
-        try:
-            tools = await self._session.list_tools()
-            self._tools_cache = [
-                {
-                    "name": f"{self.name}.{t.name}",
-                    "description": t.description or "",
-                    "input_schema": tool_schema(t),
-                    # 透传注解：main.py 用 mcp_tool_risk 决定只读工具能否免审批
-                    "annotations": self._annotation_dict(getattr(t, "annotations", None)),
-                }
-                for t in tools.tools
-            ]
-        except Exception as exc:
-            logger.warning("MCP 工具列表拉取失败 [%s]：%s", self.name, exc)
-        return self._tools_cache
-
-    @staticmethod
-    def _annotation_dict(ann) -> dict | None:
-        """把 SDK 的 ToolAnnotations（pydantic）转成 dict，供风险分级使用。"""
-        if ann is None:
-            return None
-        if isinstance(ann, dict):
-            return ann
-        dump = getattr(ann, "model_dump", None)
-        if callable(dump):
-            try:
-                return dump()
-            # aqg: top-level boundary —— 失败仅降级本能力
-            except Exception:  # noqa: BLE001
-                return None
-        return None
-
-    async def call_tool(self, tool_name: str, arguments: dict) -> dict:
-        """调用 Server 的工具（去掉名称前缀 '<server>.' 部分）。"""
-        if self._session is None:
-            return {"error": f"MCP 客户端 {self.name} 未连接"}
-        real_name = tool_name.split(".", 1)[1] if "." in tool_name else tool_name
-        try:
-            result = await asyncio.wait_for(self._session.call_tool(real_name, arguments), timeout=self.timeout)
-            content = []
-            for item in result.content:
-                if hasattr(item, "text"):
-                    content.append(item.text)
-            return {"ok": True, "content": content}
-        except Exception as exc:
-            return {"error": str(exc)[:200]}
-
-    async def close(self) -> None:
-        """关闭连接。"""
-        if self._session is not None:
-            try:
-                await self._session.__aexit__(None, None, None)
-            except Exception:
-                pass
-            self._session = None
-
-
 class MCPClientHub:
-    """管理多个 MCP Client 连接。"""
+    """管理多个 stdio MCP Server；连接、工具发现、调用路由。"""
 
     def __init__(self, servers_cfg: list[dict], timeout: int = 15):
-        self._clients: dict[str, MCPClientWrapper] = {}
+        self._clients: dict[str, MCPClient] = {}
+        self._tool_cache: dict[str, list[dict]] = {}
         for s in servers_cfg:
-            if isinstance(s, dict) and s.get("command"):
-                name = s.get("name", s["command"])
-                self._clients[name] = MCPClientWrapper(
-                    name=name, command=s["command"], args=s.get("args", []), env=s.get("env"), timeout=timeout,
-                )
+            if not isinstance(s, dict) or not s.get("command"):
+                continue
+            name = str(s.get("name") or s["command"])
+            self._clients[name] = MCPClient(
+                name=name,
+                command=str(s["command"]),
+                args=list(s.get("args") or []),
+                env=s.get("env") or None,
+                timeout=timeout,
+            )
+
+    @property
+    def server_count(self) -> int:
+        return len(self._clients)
 
     async def connect_all(self) -> int:
-        """连接所有 auto_connect=True 的 server；返回连接成功数."""
+        """连接所有 Server；单个失败只记日志，不阻塞其它 Server。"""
         ok = 0
-        for c in self._clients.values():
-            if await c.connect():
+        for name, client in self._clients.items():
+            try:
+                self._tool_cache[name] = await client.connect()
                 ok += 1
+                logger.info("MCP 客户端已连接：%s", name)
+            except Exception as exc:  # noqa: BLE001 —— 连接失败不阻塞启动
+                logger.warning("MCP 客户端连接失败 [%s]（%s）", name, exc)
         return ok
 
     async def collect_tools(self) -> list[dict]:
-        """收集所有已连接 Server 的工具。"""
-        tools = []
-        for c in self._clients.values():
-            tools.extend(await c.list_tools())
-        return tools
+        """把缓存工具加上 `<server>.` 前缀，供 main.py 注册为 `mcp__server__tool`。"""
+        out: list[dict] = []
+        for server, tools in self._tool_cache.items():
+            for t in tools:
+                if not isinstance(t, dict) or not t.get("name"):
+                    continue
+                item = dict(t)
+                item["name"] = f"{server}.{t['name']}"
+                item["server"] = server
+                out.append(item)
+        return out
 
     async def call(self, tool_name: str, arguments: dict) -> dict:
-        """路由调用：根据 <server>.<tool> 格式找到对应 Server。"""
-        server_name = tool_name.split(".")[0]
-        client = self._clients.get(server_name)
-        if not client:
-            return {"error": f"未找到 MCP Server {server_name}"}
-        return await client.call_tool(tool_name, arguments)
+        """按 `<server>.<tool>` 路由；结果保留旧 `{ok, content}` 形状。"""
+        server, sep, real = tool_name.partition(".")
+        if not sep or not server or not real:
+            return {"error": f"非法 MCP 工具名：{tool_name}"}
+        client = self._clients.get(server)
+        if client is None:
+            return {"error": f"未找到 MCP Server {server}"}
+        result = await client.call_tool(real, arguments or {})
+        if "mcp_result" in result:
+            return {"ok": True, "content": [result["mcp_result"]]}
+        return result
 
     async def close_all(self) -> None:
-        """关闭所有连接。"""
-        for c in self._clients.values():
-            await c.close()
+        for client in self._clients.values():
+            await client.close()
 
     def status(self) -> dict:
-        """返回各连接状态（用于 /api/mcp 路由）。"""
-        return {name: "connected" if c._session is not None else "disconnected" for name, c in self._clients.items()}
+        return {
+            name: "connected" if c.connected else "disconnected"
+            for name, c in self._clients.items()
+        }
+
+    def tool_names(self, server: str) -> list[str]:
+        return [str(t.get("name", "")) for t in self._tool_cache.get(server, []) if t.get("name")]
 
 
-# ---------- 高级访问函数 ----------
+# ---------- 进程级单例 ----------
 
 _hub: MCPClientHub | None = None
 
 
-def init_mcp_client(cfg: dict) -> MCPClientHub | None:
-    """根据 settings.mcp_client 配置初始化 Hub。返回 None 表示未启用或空配置。"""
+def init_mcp_client(cfg: dict, extra_servers: list[dict] | None = None) -> MCPClientHub | None:
+    """按 settings.mcp_client 初始化；额外兼容旧 server.mcp 配置。
+
+    旧配置的 server.mcp 仍然受原开关（非 MOCK）控制，由调用方过滤后传入；
+    两者走同一个 Hub，避免第二条 MCP 生命周期与重复注册代码。
+    """
     global _hub
-    if not cfg.get("enabled", False):
+    servers = list(cfg.get("servers") or []) + list(extra_servers or [])
+    if not cfg.get("enabled", False) and not extra_servers:
         return None
-    servers = cfg.get("servers", [])
     if not servers:
         return None
     _hub = MCPClientHub(servers, timeout=cfg.get("timeout", 15))
@@ -197,7 +115,6 @@ def init_mcp_client(cfg: dict) -> MCPClientHub | None:
 
 
 async def shutdown_mcp_client() -> None:
-    """清理函数（在 FastAPI lifespan 关闭段调用）。"""
     global _hub
     if _hub is not None:
         await _hub.close_all()

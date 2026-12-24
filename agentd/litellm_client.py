@@ -78,10 +78,14 @@ class LiteLLMClient:
         self.call_count = 0
         self._actual_completion_tokens = 0  # 跟踪实际完成 tokens
 
-    async def chat(self, messages: list[dict], tools: list[dict] | None = None):
+    async def chat(
+        self, messages: list[dict], tools: list[dict] | None = None,
+        max_tokens: int | None = None,
+    ):
         """流式调用。yield litellm 响应 chunk（与 OpenAI 格式相同）。
 
         自动重试：primary 失败 → fallback 列表顺序尝试。
+        max_tokens 由 Agent 按模型窗口 25% 预留后传入；None 时用配置值。
         """
         # 构建完整 model 列表（primary + fallbacks）
         models = [self._primary_model] + self._fallbacks
@@ -93,7 +97,7 @@ class LiteLLMClient:
                     "model": model,
                     "messages": messages,
                     "temperature": self._temperature,
-                    "max_tokens": self._max_tokens,
+                    "max_tokens": int(max_tokens or self._max_tokens),
                     "timeout": self._timeout,
                     "stream": True,
                     "drop_params": True,

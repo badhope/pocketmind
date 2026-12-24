@@ -67,6 +67,15 @@ class Store(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_VERS
                 "content TEXT NOT NULL, created_at REAL NOT NULL)"
         )
         db.execSQL("CREATE INDEX idx_archives_session ON archives(session_id, id)")
+        db.execSQL(
+            "CREATE TABLE run_events(" +
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, " +
+                "session_id TEXT NOT NULL, seq INTEGER NOT NULL, event TEXT NOT NULL, " +
+                "created_at REAL NOT NULL, UNIQUE(run_id, seq))"
+        )
+        db.execSQL("CREATE INDEX idx_run_events_run ON run_events(run_id, seq)")
+        db.execSQL("CREATE INDEX idx_run_events_session ON run_events(session_id)")
+        db.execSQL("CREATE INDEX idx_run_events_created ON run_events(created_at)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -96,6 +105,18 @@ class Store(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_VERS
                     "content TEXT NOT NULL, created_at REAL NOT NULL)"
             )
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_archives_session ON archives(session_id, id)")
+        }
+        // v3 → v4：run 事件日志。断线重放/刷新重挂唯一数据源；保留 7 天。
+        if (oldVersion < 4) {
+            db.execSQL(
+                "CREATE TABLE IF NOT EXISTS run_events(" +
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, " +
+                    "session_id TEXT NOT NULL, seq INTEGER NOT NULL, event TEXT NOT NULL, " +
+                    "created_at REAL NOT NULL, UNIQUE(run_id, seq))"
+            )
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_run_events_run ON run_events(run_id, seq)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_run_events_session ON run_events(session_id)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_run_events_created ON run_events(created_at)")
         }
     }
 
@@ -176,6 +197,8 @@ class Store(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_VERS
             db.delete("todos", "session_id = ?", arrayOf(id))
             db.delete("archives", "session_id = ?", arrayOf(id))
             db.delete("jobs", "session_id = ?", arrayOf(id))
+            // run 事件必须跟会话一起删；否则重放接口还能读出已删会话的正文。
+            db.delete("run_events", "session_id = ?", arrayOf(id))
             // 检查点记录先取出备份路径，交给上层删文件（见 checkpointBackupsOf）
             db.delete("checkpoints", "session_id = ?", arrayOf(id))
             val n = db.delete("sessions", "id = ?", arrayOf(id))
@@ -630,9 +653,100 @@ class Store(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_VERS
         readableDatabase.rawQuery("SELECT archived_upto FROM sessions WHERE id = ?", arrayOf(sessionId))
             .use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
 
+    // ---------- run 事件日志（断线续传 / 刷新重挂） ----------
+
+    /**
+     * 批量写入一次 run 的增量事件。UNIQUE(run_id, seq) + IGNORE 保证重试幂等；
+     * 调用方按 seq 排好序，这里不再二次装饰。
+     */
+    fun addRunEvents(
+        runId: String,
+        sessionId: String,
+        events: List<JSONObject>,
+        createdAt: Double = now(),
+    ) {
+        if (events.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (ev in events) {
+                val seq = ev.optInt("seq", -1)
+                if (seq <= 0) continue
+                val cv = android.content.ContentValues().apply {
+                    put("run_id", runId)
+                    put("session_id", sessionId)
+                    put("seq", seq)
+                    put("event", ev.toString())
+                    put("created_at", createdAt)
+                }
+                db.insertWithOnConflict("run_events", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /** 按 seq 升序返回 after 之后的事件；坏 JSON 跳过，不让整次重放失败。 */
+    fun getRunEvents(runId: String, after: Int = 0): JSONArray {
+        val out = JSONArray()
+        readableDatabase.rawQuery(
+            "SELECT event FROM run_events WHERE run_id = ? AND seq > ? ORDER BY seq ASC",
+            arrayOf(runId, maxOf(0, after).toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                val raw = c.getString(0)
+                try {
+                    out.put(JSONObject(raw))
+                } catch (_: Exception) {
+                    // 单条损坏不应让整次重放 500。
+                }
+            }
+        }
+        return out
+    }
+
+    /** 不读全量事件，只看最后一条判断 run 状态；不存在返回 null。 */
+    fun getRunStatus(runId: String): JSONObject? {
+        var seq = 0
+        var sessionId = ""
+        var raw = ""
+        readableDatabase.rawQuery(
+            "SELECT seq, session_id, event FROM run_events WHERE run_id = ? " +
+                "ORDER BY seq DESC LIMIT 1", arrayOf(runId)
+        ).use { c ->
+            if (c.moveToFirst()) {
+                seq = c.getInt(0)
+                sessionId = c.getString(1)
+                raw = c.getString(2)
+            }
+        }
+        if (seq <= 0) return null
+        val type = try { JSONObject(raw).optString("type") } catch (_: Exception) { "" }
+        val status = when (type) {
+            "done" -> "done"
+            "error" -> "error"
+            else -> "interrupted"
+        }
+        return JSONObject()
+            .put("run_id", runId)
+            .put("session_id", sessionId)
+            .put("last_seq", seq)
+            .put("status", status)
+            .put("terminal", type == "done" || type == "error")
+    }
+
+    /** 删除超过保留期的事件日志；默认 7 天，与 Python 侧一致。 */
+    fun pruneRunEvents(retentionSeconds: Long = 7L * 24 * 3600): Int =
+        writableDatabase.delete(
+            "run_events",
+            "created_at < ?",
+            arrayOf((now() - maxOf(0L, retentionSeconds)).toString())
+        )
+
     companion object {
         private const val DB_NAME = "pocketmind.db"
-        private const val DB_VERSION = 3
+        private const val DB_VERSION = 4
 
         fun newId(): String {
             val chars = "abcdefghijklmnopqrstuvwxyz0123456789"
