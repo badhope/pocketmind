@@ -180,6 +180,22 @@ if [ "$RUN_BACKEND" = 1 ]; then
   step "p34 用户旅程（真实 HTTP：会话→工具→审批→导出导入→定时任务→删除）" run_py smoke/p34_user_journey_test.py
   step "p35 CSS 层叠守卫（通用规则不得压掉组件布局）" run_py smoke/p35_css_cascade_test.py
   step "p36 检索与备份格式（工具输出搜索 / format_version 导入规则）" run_py smoke/p36_search_and_format_test.py
+  step "p37 开发工作区 API 与 PTY（文件树 / diff / 命令 / 路径 jail）" run_py smoke/p37_workspace_test.py
+  step "p38 M1.1 代码工具与工作区任务（编辑/Git/变更撤销/后台取消/PTY 复用）" run_py smoke/p38_m11_test.py
+  step "p39 M1.2 文件锁与 Git 合并（分支/冲突/patch）" run_py smoke/p39_m12_test.py
+  step "p40 Agent Harness（单轮预算/重复调用/非法参数/原子写/Git 工具）" run_py smoke/p40_harness_test.py
+  step "p41 合并检查点（预合并 ref/撤销/中止清理）" run_py smoke/p41_merge_checkpoint_test.py
+  step "p42 三路冲突块（ours/base/theirs 逐块选择）" run_py smoke/p42_conflict_blocks_test.py
+  step "p43 生命周期（注入 store/scheduler 的启停顺序）" run_py smoke/p43_lifecycle_test.py
+  step "p44 模型能力目录（窗口估算 / 自动上下文预算）" run_py smoke/p44_model_catalog_test.py
+  step "p45 Harness 预算（单轮 token / 单次模型墙钟）" run_py smoke/p45_harness_budget_test.py
+  step "p46 RunContext（run_id / 事件 seq / 队列出口）" run_py smoke/p46_run_context_test.py
+  step "p47 工具运行时（解析 / 累计预算 / strict schema）" run_py smoke/p47_tool_runtime_test.py
+  step "p48 工具并发（只读批次 / 顺序回填 / 写操作串行）" run_py smoke/p48_tool_parallel_test.py
+  step "p49 工具上下文预算（schema 先占 / 累计裁剪）" run_py smoke/p49_tool_context_test.py
+  step "p50 思考上下文（捕获 / 落库 / 历史恢复 / 厂商协议回传）" run_py smoke/p50_reasoning_context_test.py
+  step "p51 八层审计修复（预算收敛 / deadline / tool id / 参数落库 / 生命周期）" run_py smoke/p51_harness_hardening_test.py
+  step "p52 Run 事件层（落库 / seq 重放 / 断连不取消 / 状态 / 清理）" run_py smoke/p52_run_events_test.py
   step "版本一致性（main.py / package.json / gradle.properties）" run_py tests/check_version.py
   if [ "$WITH_DEP_AUDIT" = 1 ]; then
     step "p22 依赖漏洞扫描（OSV.dev，需外网）" run_py smoke/p22_dep_audit_test.py
